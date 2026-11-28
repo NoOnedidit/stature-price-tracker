@@ -1,0 +1,14 @@
+{
+  "name": "stature-price-tracker",
+  "version": "1.0.0",
+  "description": "Shared STATURE price tracker API",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.21.2",
+    "mongodb": "^6.12.0"
+  }
+}
