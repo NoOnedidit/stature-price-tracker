@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         The Flock's Price Tracker
 // @namespace    stature-price-tracker
-// @version      1.2.0
+// @version      1.4.0
 // @description  Automatically collect and share STATURE abroad prices
 // @match        https://playstature.com/travel.php*
 // @grant        GM_xmlhttpRequest
@@ -19,6 +19,18 @@
 
     const SCAN_INTERVAL = 5 * 1000;
     const REFRESH_INTERVAL = 30 * 1000;
+
+    const CONTRABAND_ITEMS = [
+        'counterfeit watches',
+        'unlicensed pharmaceuticals',
+        'unregistered gun parts'
+    ];
+
+    const GREYHAVEN_UPGRADES = [
+        'bolted lockbox',
+        'hidden compartment',
+        'steamer trunk'
+    ];
 
     let scanInProgress = false;
     let sharedPrices = [];
@@ -39,6 +51,65 @@
             .replace(/ harbour$/i, '')
             .replace(/[^a-z0-9]+/g, '_')
             .replace(/^_+|_+$/g, '');
+    }
+
+    function normaliseItemName(value) {
+        return clean(value)
+            .toLowerCase()
+            .replace(/\s+contraband$/i, '')
+            .replace(/[^a-z0-9]+/g, ' ')
+            .trim();
+    }
+
+    function isContraband(price) {
+        const name = normaliseItemName(
+            price.itemName || price.item
+        );
+
+        return CONTRABAND_ITEMS.includes(name);
+    }
+
+    function isGreyhavenTravelGear(price) {
+        const destination = slug(
+            price.destinationName || price.destination
+        );
+
+        const name = normaliseItemName(
+            price.itemName || price.item
+        );
+
+        const itemId = normaliseItemName(price.item);
+
+        return destination === 'greyhaven' &&
+            (name === 'travel gear' || itemId === 'travel gear');
+    }
+
+    function isGreyhavenUpgrade(price) {
+        const destination = slug(
+            price.destinationName || price.destination
+        );
+
+        const name = normaliseItemName(
+            price.itemName || price.item
+        );
+
+        const itemId = normaliseItemName(price.item);
+
+        return destination === 'greyhaven' &&
+            (
+                GREYHAVEN_UPGRADES.includes(name) ||
+                GREYHAVEN_UPGRADES.includes(itemId)
+            );
+    }
+
+    function isExcludedGreyhavenItem(price) {
+        return isGreyhavenTravelGear(price) ||
+            isGreyhavenUpgrade(price);
+    }
+
+    function displayItemName(price) {
+        return clean(price.itemName || price.item)
+            .replace(/\s+contraband$/i, '');
     }
 
     function money(value) {
@@ -77,7 +148,7 @@
     }
 
     // --------------------------------------------------
-    // COLLECT PRICES FROM THE TRAVEL PAGE
+    // COLLECT PRICES
     // --------------------------------------------------
 
     function collectPrices() {
@@ -96,6 +167,19 @@
 
             if (!nameElement || !idElement) return;
 
+            const observation = {
+                destination: destination.id,
+                destinationName: destination.name,
+                item: clean(idElement.value),
+                itemName: clean(nameElement.textContent),
+                category: 'market',
+                buyPrice: null,
+                sellPrice: null
+            };
+
+            // Exclude non-tradeable Greyhaven items.
+            if (isExcludedGreyhavenItem(observation)) return;
+
             const buyElement = row.querySelector('[data-l="Buy"]');
             const sellElement = row.querySelector('[data-l="Sell"]');
 
@@ -103,21 +187,13 @@
                 '[title="Not sold here"]'
             );
 
-            const buyPrice = buyUnavailable
+            observation.buyPrice = buyUnavailable
                 ? null
                 : money(buyElement?.textContent);
 
-            const sellPrice = money(sellElement?.textContent);
+            observation.sellPrice = money(sellElement?.textContent);
 
-            observations.push({
-                destination: destination.id,
-                destinationName: destination.name,
-                item: clean(idElement.value),
-                itemName: clean(nameElement.textContent),
-                category: 'market',
-                buyPrice,
-                sellPrice
-            });
+            observations.push(observation);
         });
 
         // Speciality shop prices
@@ -130,18 +206,20 @@
 
             if (!nameElement || !idElement || !button) return;
 
-            const buttonText = clean(button.textContent);
-            const price = money(buttonText);
-
-            observations.push({
+            const observation = {
                 destination: destination.id,
                 destinationName: destination.name,
                 item: clean(idElement.value),
                 itemName: clean(nameElement.textContent),
                 category: 'speciality_shop',
-                buyPrice: price,
+                buyPrice: money(button.textContent),
                 sellPrice: null
-            });
+            };
+
+            // Exclude non-tradeable Greyhaven upgrades here too.
+            if (isExcludedGreyhavenItem(observation)) return;
+
+            observations.push(observation);
         });
 
         return observations;
@@ -169,12 +247,9 @@
                             response.status < 200 ||
                             response.status >= 300
                         ) {
-                            reject(
-                                new Error(
-                                    result.error ||
-                                    `HTTP ${response.status}`
-                                )
-                            );
+                            reject(new Error(
+                                result.error || `HTTP ${response.status}`
+                            ));
                             return;
                         }
 
@@ -185,7 +260,9 @@
                 },
 
                 onerror() {
-                    reject(new Error('Could not connect to the tracker API.'));
+                    reject(new Error(
+                        'Could not connect to the tracker API.'
+                    ));
                 },
 
                 ontimeout() {
@@ -198,7 +275,7 @@
     }
 
     // --------------------------------------------------
-    // STATUS DISPLAY
+    // STATUS
     // --------------------------------------------------
 
     function setStatus(message, type = 'normal') {
@@ -227,12 +304,6 @@
 
         try {
             const observations = collectPrices();
-
-            if (!observations.length) {
-                setStatus('Waiting for travel prices...');
-                return;
-            }
-
             const changed = [];
 
             observations.forEach(observation => {
@@ -258,6 +329,11 @@
                     });
                 }
             });
+
+            if (!observations.length) {
+                setStatus('Waiting for travel prices...');
+                return;
+            }
 
             if (!changed.length) {
                 setStatus(
@@ -289,7 +365,6 @@
                 throw new Error('Not all prices were saved.');
             }
 
-            // Save local signatures only after successful upload.
             changed.forEach(observation => {
                 GM_setValue(
                     observation._storageKey,
@@ -305,7 +380,7 @@
             await refreshPrices(false);
 
         } catch (error) {
-            console.error('[STATURE Tracker] Scan error:', error);
+            console.error('[Flock Tracker] Scan error:', error);
             setStatus('Upload error: ' + error.message, 'error');
         } finally {
             scanInProgress = false;
@@ -318,10 +393,7 @@
 
     async function refreshPrices(showStatus = true) {
         try {
-            const response = await request(
-                'GET',
-                '/api/prices'
-            );
+            const response = await request('GET', '/api/prices');
 
             sharedPrices =
                 response.prices ||
@@ -333,6 +405,11 @@
                 sharedPrices = [];
             }
 
+            // Hide old excluded Greyhaven entries too.
+            sharedPrices = sharedPrices.filter(
+                price => !isExcludedGreyhavenItem(price)
+            );
+
             renderPrices();
 
             if (showStatus) {
@@ -343,7 +420,7 @@
             }
 
         } catch (error) {
-            console.error('[STATURE Tracker] Refresh error:', error);
+            console.error('[Flock Tracker] Refresh error:', error);
 
             if (showStatus) {
                 setStatus('Refresh error: ' + error.message, 'error');
@@ -352,7 +429,39 @@
     }
 
     // --------------------------------------------------
-    // USER INTERFACE
+    // WINDOW POSITION AND SIZE
+    // --------------------------------------------------
+
+    function saveWindowSize() {
+        const panel = document.getElementById(
+            'stature-tracker-panel'
+        );
+
+        if (!panel || panel.classList.contains('st-minimized')) {
+            return;
+        }
+
+        const rect = panel.getBoundingClientRect();
+
+        GM_setValue('flock_window_width', Math.round(rect.width));
+        GM_setValue('flock_window_height', Math.round(rect.height));
+    }
+
+    function saveWindowPosition() {
+        const panel = document.getElementById(
+            'stature-tracker-panel'
+        );
+
+        if (!panel) return;
+
+        const rect = panel.getBoundingClientRect();
+
+        GM_setValue('flock_window_left', Math.round(rect.left));
+        GM_setValue('flock_window_top', Math.round(rect.top));
+    }
+
+    // --------------------------------------------------
+    // CREATE WINDOW
     // --------------------------------------------------
 
     function createPanel() {
@@ -361,39 +470,87 @@
         }
 
         const panel = document.createElement('div');
-
         panel.id = 'stature-tracker-panel';
+
+        const savedWidth = Number(
+            GM_getValue('flock_window_width', 380)
+        );
+
+        const savedHeight = Number(
+            GM_getValue('flock_window_height', 500)
+        );
+
+        panel.style.width =
+            `${Math.min(900, Math.max(300, savedWidth))}px`;
+
+        panel.style.height =
+            `${Math.min(window.innerHeight * 0.85, Math.max(200, savedHeight))}px`;
+
+        const savedLeft = GM_getValue('flock_window_left', null);
+        const savedTop = GM_getValue('flock_window_top', null);
+
+        if (
+            Number.isFinite(Number(savedLeft)) &&
+            savedLeft !== null &&
+            Number.isFinite(Number(savedTop)) &&
+            savedTop !== null
+        ) {
+            panel.style.left = Math.max(
+                0,
+                Math.min(
+                    window.innerWidth - 100,
+                    Number(savedLeft)
+                )
+            ) + 'px';
+
+            panel.style.top = Math.max(
+                0,
+                Math.min(
+                    window.innerHeight - 60,
+                    Number(savedTop)
+                )
+            ) + 'px';
+
+            panel.style.right = 'auto';
+            panel.style.bottom = 'auto';
+        }
 
         panel.innerHTML = `
             <div class="st-header">
                 <strong>The Flock's Price Tracker</strong>
-                <span class="st-version">v1.2</span>
+
+                <button
+                    id="stature-minimize-button"
+                    title="Minimise or restore tracker"
+                >−</button>
             </div>
 
-            <div class="st-status" id="stature-tracker-status">
-                Starting automatic tracker...
-            </div>
+            <div class="st-body">
+                <div class="st-status" id="stature-tracker-status">
+                    Starting automatic tracker...
+                </div>
 
-            <div class="st-controls">
-                <select id="stature-destination-filter">
-                    <option value="all">All destinations</option>
-                </select>
+                <div class="st-controls">
+                    <select id="stature-destination-filter">
+                        <option value="all">All destinations</option>
+                    </select>
 
-                <button id="stature-refresh-button">
-                    Refresh Prices
-                </button>
-            </div>
+                    <button id="stature-refresh-button">
+                        Refresh Prices
+                    </button>
+                </div>
 
-            <div class="st-price-count" id="stature-price-count">
-                Loading shared prices...
-            </div>
+                <div class="st-price-count" id="stature-price-count">
+                    Loading shared prices...
+                </div>
 
-            <div class="st-prices" id="stature-shared-prices">
-                Loading...
-            </div>
+                <div class="st-prices" id="stature-shared-prices">
+                    Loading...
+                </div>
 
-            <div class="st-footer">
-                Automatic scan every 5 seconds
+                <div class="st-footer">
+                    Automatic scanning every 5 seconds
+                </div>
             </div>
         `;
 
@@ -404,38 +561,74 @@
                 position: fixed;
                 right: 15px;
                 bottom: 15px;
-                width: 360px;
-                max-height: 65vh;
                 z-index: 999999;
+                display: flex;
+                flex-direction: column;
+                min-width: 300px;
+                min-height: 200px;
+                max-width: 85vw;
+                max-height: 85vh;
+                resize: both;
+                overflow: auto;
+                box-sizing: border-box;
                 background: #20242b;
                 color: #eeeeee;
-                border: 1px solid #454b55;
+                border: 1px solid #59616e;
                 border-radius: 9px;
                 box-shadow: 0 4px 18px rgba(0,0,0,.45);
                 font-family: Arial, sans-serif;
                 font-size: 13px;
-                overflow: hidden;
             }
 
             #stature-tracker-panel .st-header {
                 display: flex;
+                flex: 0 0 auto;
                 justify-content: space-between;
                 align-items: center;
+                gap: 10px;
                 padding: 11px 13px;
                 background: #303741;
                 border-bottom: 1px solid #454b55;
+                cursor: move;
+                user-select: none;
+                touch-action: none;
             }
 
             #stature-tracker-panel .st-header strong {
                 font-size: 14px;
+                pointer-events: none;
             }
 
-            #stature-tracker-panel .st-version {
-                color: #aab3bf;
+            #stature-tracker-panel button {
+                background: #343b46;
+                color: white;
+                border: 1px solid #59616e;
+                border-radius: 5px;
+                padding: 7px;
                 font-size: 11px;
+                cursor: pointer;
+            }
+
+            #stature-tracker-panel button:hover {
+                background: #46515f;
+            }
+
+            #stature-tracker-panel #stature-minimize-button {
+                min-width: 28px;
+                font-size: 18px;
+                line-height: 16px;
+                cursor: pointer;
+            }
+
+            #stature-tracker-panel .st-body {
+                display: flex;
+                flex: 1 1 auto;
+                flex-direction: column;
+                min-height: 0;
             }
 
             #stature-tracker-panel .st-status {
+                flex: 0 0 auto;
                 padding: 9px 13px;
                 color: #cccccc;
                 font-size: 11px;
@@ -444,12 +637,14 @@
 
             #stature-tracker-panel .st-controls {
                 display: flex;
+                flex: 0 0 auto;
                 gap: 7px;
                 padding: 9px;
             }
 
-            #stature-tracker-panel select,
-            #stature-tracker-panel button {
+            #stature-tracker-panel select {
+                flex: 1;
+                min-width: 0;
                 background: #343b46;
                 color: white;
                 border: 1px solid #59616e;
@@ -458,28 +653,17 @@
                 font-size: 11px;
             }
 
-            #stature-tracker-panel select {
-                flex: 1;
-                min-width: 0;
-            }
-
-            #stature-tracker-panel button {
-                cursor: pointer;
-            }
-
-            #stature-tracker-panel button:hover {
-                background: #46515f;
-            }
-
             #stature-tracker-panel .st-price-count {
+                flex: 0 0 auto;
                 padding: 4px 12px 8px;
                 color: #aab3bf;
                 font-size: 11px;
             }
 
             #stature-tracker-panel .st-prices {
-                overflow-y: auto;
-                max-height: 38vh;
+                flex: 1 1 auto;
+                min-height: 0;
+                overflow: auto;
                 padding: 0 10px 10px;
             }
 
@@ -488,6 +672,16 @@
                 color: #8fc7ff;
                 font-weight: bold;
                 border-bottom: 1px solid #454b55;
+            }
+
+            #stature-tracker-panel .st-section {
+                padding: 7px 4px 4px;
+                margin-top: 5px;
+                color: #e4c47a;
+                font-size: 11px;
+                font-weight: bold;
+                text-transform: uppercase;
+                letter-spacing: .5px;
             }
 
             #stature-tracker-panel .st-item {
@@ -506,6 +700,7 @@
             }
 
             #stature-tracker-panel .st-footer {
+                flex: 0 0 auto;
                 padding: 8px 12px;
                 background: #292f38;
                 color: #9da8b5;
@@ -513,10 +708,130 @@
                 text-align: center;
                 border-top: 1px solid #454b55;
             }
+
+            #stature-tracker-panel.st-minimized {
+                width: auto !important;
+                height: auto !important;
+                min-width: 260px;
+                min-height: 0;
+                resize: none;
+                overflow: hidden;
+            }
+
+            #stature-tracker-panel.st-minimized .st-body {
+                display: none;
+            }
         `;
 
         document.head.appendChild(style);
         document.body.appendChild(panel);
+
+        // --------------------------------------------------
+        // DRAGGABLE WINDOW
+        // --------------------------------------------------
+
+        const header = panel.querySelector('.st-header');
+
+        let dragging = false;
+        let dragOffsetX = 0;
+        let dragOffsetY = 0;
+
+        header.addEventListener('pointerdown', event => {
+            if (event.target.closest('button')) return;
+            if (event.button !== 0) return;
+
+            dragging = true;
+
+            const rect = panel.getBoundingClientRect();
+
+            dragOffsetX = event.clientX - rect.left;
+            dragOffsetY = event.clientY - rect.top;
+
+            // Change from right/bottom to left/top positioning.
+            panel.style.right = 'auto';
+            panel.style.bottom = 'auto';
+            panel.style.left = rect.left + 'px';
+            panel.style.top = rect.top + 'px';
+
+            header.setPointerCapture(event.pointerId);
+        });
+
+        header.addEventListener('pointermove', event => {
+            if (!dragging) return;
+
+            const maxX = Math.max(
+                0,
+                window.innerWidth - panel.offsetWidth
+            );
+
+            const maxY = Math.max(
+                0,
+                window.innerHeight - panel.offsetHeight
+            );
+
+            const x = Math.max(
+                0,
+                Math.min(maxX, event.clientX - dragOffsetX)
+            );
+
+            const y = Math.max(
+                0,
+                Math.min(maxY, event.clientY - dragOffsetY)
+            );
+
+            panel.style.left = x + 'px';
+            panel.style.top = y + 'px';
+        });
+
+        function stopDragging() {
+            if (!dragging) return;
+
+            dragging = false;
+            saveWindowPosition();
+        }
+
+        header.addEventListener('pointerup', stopDragging);
+        header.addEventListener('pointercancel', stopDragging);
+
+        // --------------------------------------------------
+        // MINIMISE / RESTORE
+        // --------------------------------------------------
+
+        const minimizeButton = document.getElementById(
+            'stature-minimize-button'
+        );
+
+        function updateMinimizeState() {
+            const minimized = panel.classList.contains('st-minimized');
+
+            minimizeButton.textContent = minimized ? '+' : '−';
+            minimizeButton.title = minimized
+                ? 'Restore tracker'
+                : 'Minimise tracker';
+
+            GM_setValue('flock_window_minimized', minimized);
+        }
+
+        minimizeButton.addEventListener('click', () => {
+            panel.classList.toggle('st-minimized');
+            updateMinimizeState();
+        });
+
+        if (GM_getValue('flock_window_minimized', false)) {
+            panel.classList.add('st-minimized');
+            updateMinimizeState();
+        }
+
+        // --------------------------------------------------
+        // SAVE WINDOW SIZE
+        // --------------------------------------------------
+
+        panel.addEventListener('pointerup', saveWindowSize);
+        panel.addEventListener('mouseup', saveWindowSize);
+
+        // --------------------------------------------------
+        // BUTTONS AND FILTER
+        // --------------------------------------------------
 
         document.getElementById(
             'stature-refresh-button'
@@ -549,7 +864,6 @@
 
         if (!container || !count || !filter) return;
 
-        // Update destination dropdown.
         const destinations = [
             ...new Map(
                 sharedPrices.map(price => [
@@ -598,51 +912,91 @@
                 price.destinationName || price.destination || 'Unknown';
 
             if (!grouped[destination]) {
-                grouped[destination] = [];
+                grouped[destination] = {
+                    market: [],
+                    contraband: [],
+                    speciality_shop: []
+                };
             }
 
-            grouped[destination].push(price);
+            if (isContraband(price)) {
+                grouped[destination].contraband.push(price);
+            } else if (price.category === 'speciality_shop') {
+                grouped[destination].speciality_shop.push(price);
+            } else {
+                grouped[destination].market.push(price);
+            }
         });
 
         container.innerHTML = '';
 
-        Object.keys(grouped)
-            .sort()
-            .forEach(destination => {
-                const heading = document.createElement('div');
-                heading.className = 'st-destination';
-                heading.textContent = destination;
-                container.appendChild(heading);
+        function addSection(destinationContainer, title, items) {
+            if (!items.length) return;
 
-                grouped[destination].forEach(price => {
-                    const item = document.createElement('div');
-                    item.className = 'st-item';
+            const heading = document.createElement('div');
+            heading.className = 'st-section';
+            heading.textContent = title;
+            destinationContainer.appendChild(heading);
 
-                    const name = document.createElement('div');
-                    name.className = 'st-item-name';
-                    name.textContent = price.itemName || price.item;
+            items.forEach(price => {
+                const item = document.createElement('div');
+                item.className = 'st-item';
 
-                    const prices = document.createElement('div');
-                    prices.className = 'st-item-prices';
+                const name = document.createElement('div');
+                name.className = 'st-item-name';
+                name.textContent = displayItemName(price);
 
-                    const buy = price.buyPrice == null
-                        ? '—'
-                        : '£' + Number(price.buyPrice).toLocaleString();
+                const prices = document.createElement('div');
+                prices.className = 'st-item-prices';
 
-                    const sell = price.sellPrice == null
-                        ? '—'
-                        : '£' + Number(price.sellPrice).toLocaleString();
+                const buy = price.buyPrice == null
+                    ? '—'
+                    : '£' + Number(price.buyPrice).toLocaleString();
 
-                    prices.textContent =
-                        price.category === 'speciality_shop'
-                            ? `Shop price: ${buy}`
-                            : `Buy: ${buy}  |  Sell: ${sell}`;
+                const sell = price.sellPrice == null
+                    ? '—'
+                    : '£' + Number(price.sellPrice).toLocaleString();
 
-                    item.appendChild(name);
-                    item.appendChild(prices);
-                    container.appendChild(item);
-                });
+                prices.textContent =
+                    price.category === 'speciality_shop'
+                        ? `Shop price: ${buy}`
+                        : `Buy: ${buy}  |  Sell: ${sell}`;
+
+                item.appendChild(name);
+                item.appendChild(prices);
+                destinationContainer.appendChild(item);
             });
+        }
+
+        Object.keys(grouped).sort().forEach(destination => {
+            const destinationContainer = document.createElement('div');
+
+            const heading = document.createElement('div');
+            heading.className = 'st-destination';
+            heading.textContent = destination;
+
+            destinationContainer.appendChild(heading);
+
+            addSection(
+                destinationContainer,
+                'Market',
+                grouped[destination].market
+            );
+
+            addSection(
+                destinationContainer,
+                'Contraband',
+                grouped[destination].contraband
+            );
+
+            addSection(
+                destinationContainer,
+                'Speciality Shop',
+                grouped[destination].speciality_shop
+            );
+
+            container.appendChild(destinationContainer);
+        });
     }
 
     // --------------------------------------------------
@@ -652,17 +1006,14 @@
     function start() {
         createPanel();
 
-        // Initial scan and shared price refresh.
         scanAndUpload();
         refreshPrices();
 
-        // Automatic scanning every 5 seconds.
         setInterval(scanAndUpload, SCAN_INTERVAL);
 
-        // Refresh shared prices every 30 seconds.
         setInterval(() => refreshPrices(false), REFRESH_INTERVAL);
 
-        console.log('[STATURE Tracker] Version 1.2 started.');
+        console.log('[Flock Tracker] Version 1.4 started.');
     }
 
     start();
