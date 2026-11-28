@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         The Flock's Price Tracker
 // @namespace    stature-price-tracker
-// @version      1.4.0
+// @version      1.5.0
 // @description  Automatically collect and share STATURE abroad prices
 // @match        https://playstature.com/travel.php*
 // @grant        GM_xmlhttpRequest
@@ -59,6 +59,35 @@
             .replace(/\s+contraband$/i, '')
             .replace(/[^a-z0-9]+/g, ' ')
             .trim();
+    }
+
+    // Greyhaven Smoked Fish must always use smoked_fish.
+    function canonicalItemId(destination, item, itemName) {
+        const destinationId = slug(destination);
+        const name = normaliseItemName(itemName);
+
+        if (
+            destinationId === 'greyhaven' &&
+            name === 'smoked fish'
+        ) {
+            return 'smoked_fish';
+        }
+
+        return clean(item);
+    }
+
+    // Remove the old incorrectly identified seafood record.
+    function isOldGreyhavenSmokedFishAlias(price) {
+        const destination = slug(
+            price.destinationName || price.destination
+        );
+
+        const item = normaliseItemName(price.item);
+        const name = normaliseItemName(price.itemName);
+
+        return destination === 'greyhaven' &&
+            item === 'seafood' &&
+            name === 'smoked fish';
     }
 
     function isContraband(price) {
@@ -167,17 +196,22 @@
 
             if (!nameElement || !idElement) return;
 
+            const itemName = clean(nameElement.textContent);
+
             const observation = {
                 destination: destination.id,
                 destinationName: destination.name,
-                item: clean(idElement.value),
-                itemName: clean(nameElement.textContent),
+                item: canonicalItemId(
+                    destination.id,
+                    idElement.value,
+                    itemName
+                ),
+                itemName,
                 category: 'market',
                 buyPrice: null,
                 sellPrice: null
             };
 
-            // Exclude non-tradeable Greyhaven items.
             if (isExcludedGreyhavenItem(observation)) return;
 
             const buyElement = row.querySelector('[data-l="Buy"]');
@@ -206,17 +240,22 @@
 
             if (!nameElement || !idElement || !button) return;
 
+            const itemName = clean(nameElement.textContent);
+
             const observation = {
                 destination: destination.id,
                 destinationName: destination.name,
-                item: clean(idElement.value),
-                itemName: clean(nameElement.textContent),
+                item: canonicalItemId(
+                    destination.id,
+                    idElement.value,
+                    itemName
+                ),
+                itemName,
                 category: 'speciality_shop',
                 buyPrice: money(button.textContent),
                 sellPrice: null
             };
 
-            // Exclude non-tradeable Greyhaven upgrades here too.
             if (isExcludedGreyhavenItem(observation)) return;
 
             observations.push(observation);
@@ -395,20 +434,58 @@
         try {
             const response = await request('GET', '/api/prices');
 
-            sharedPrices =
+            let prices =
                 response.prices ||
                 response.data?.prices ||
                 response.data ||
                 [];
 
-            if (!Array.isArray(sharedPrices)) {
-                sharedPrices = [];
+            if (!Array.isArray(prices)) {
+                prices = [];
             }
 
-            // Hide old excluded Greyhaven entries too.
-            sharedPrices = sharedPrices.filter(
-                price => !isExcludedGreyhavenItem(price)
+            // Hide old Greyhaven Travel Gear and upgrade entries.
+            prices = prices.filter(price =>
+                !isExcludedGreyhavenItem(price)
             );
+
+            // Hide the old incorrect seafood alias.
+            prices = prices.filter(price =>
+                !isOldGreyhavenSmokedFishAlias(price)
+            );
+
+            // Prevent duplicate entries with the same destination,
+            // item name and category. Keep the newest observation.
+            const unique = new Map();
+
+            prices.forEach(price => {
+                const key = [
+                    slug(price.destination),
+                    normaliseItemName(price.itemName || price.item),
+                    price.category || 'market'
+                ].join('_');
+
+                const existing = unique.get(key);
+
+                if (!existing) {
+                    unique.set(key, price);
+                    return;
+                }
+
+                const oldTime = Date.parse(
+                    existing.observedAt || 0
+                );
+
+                const newTime = Date.parse(
+                    price.observedAt || 0
+                );
+
+                if (newTime > oldTime) {
+                    unique.set(key, price);
+                }
+            });
+
+            sharedPrices = [...unique.values()];
 
             renderPrices();
 
@@ -490,10 +567,10 @@
         const savedTop = GM_getValue('flock_window_top', null);
 
         if (
-            Number.isFinite(Number(savedLeft)) &&
             savedLeft !== null &&
-            Number.isFinite(Number(savedTop)) &&
-            savedTop !== null
+            savedTop !== null &&
+            Number.isFinite(Number(savedLeft)) &&
+            Number.isFinite(Number(savedTop))
         ) {
             panel.style.left = Math.max(
                 0,
@@ -518,11 +595,8 @@
         panel.innerHTML = `
             <div class="st-header">
                 <strong>The Flock's Price Tracker</strong>
-
-                <button
-                    id="stature-minimize-button"
-                    title="Minimise or restore tracker"
-                >−</button>
+                <button id="stature-minimize-button"
+                    title="Minimise or restore tracker">−</button>
             </div>
 
             <div class="st-body">
@@ -617,7 +691,6 @@
                 min-width: 28px;
                 font-size: 18px;
                 line-height: 16px;
-                cursor: pointer;
             }
 
             #stature-tracker-panel .st-body {
@@ -747,7 +820,6 @@
             dragOffsetX = event.clientX - rect.left;
             dragOffsetY = event.clientY - rect.top;
 
-            // Change from right/bottom to left/top positioning.
             panel.style.right = 'auto';
             panel.style.bottom = 'auto';
             panel.style.left = rect.left + 'px';
@@ -822,16 +894,9 @@
             updateMinimizeState();
         }
 
-        // --------------------------------------------------
-        // SAVE WINDOW SIZE
-        // --------------------------------------------------
-
+        // Save resized dimensions.
         panel.addEventListener('pointerup', saveWindowSize);
         panel.addEventListener('mouseup', saveWindowSize);
-
-        // --------------------------------------------------
-        // BUTTONS AND FILTER
-        // --------------------------------------------------
 
         document.getElementById(
             'stature-refresh-button'
@@ -951,11 +1016,11 @@
 
                 const buy = price.buyPrice == null
                     ? '—'
-                    : '£' + Number(price.buyPrice).toLocaleString();
+                    : '$' + Number(price.buyPrice).toLocaleString();
 
                 const sell = price.sellPrice == null
                     ? '—'
-                    : '£' + Number(price.sellPrice).toLocaleString();
+                    : '$' + Number(price.sellPrice).toLocaleString();
 
                 prices.textContent =
                     price.category === 'speciality_shop'
@@ -1013,7 +1078,7 @@
 
         setInterval(() => refreshPrices(false), REFRESH_INTERVAL);
 
-        console.log('[Flock Tracker] Version 1.4 started.');
+        console.log('[Flock Tracker] Version 1.5 started.');
     }
 
     start();
