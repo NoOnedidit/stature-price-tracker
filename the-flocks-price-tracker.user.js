@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         The Flock's Price Tracker
 // @namespace    stature-price-tracker
-// @version      1.6.0
+// @version      1.7.0
 // @description  Automatically collect and share STATURE abroad prices
 // @match        https://playstature.com/travel.php*
 // @grant        GM_xmlhttpRequest
@@ -70,7 +70,9 @@
             return 'smoked_fish';
         }
 
-        return clean(item);
+        // Use the game's item ID when available.
+        // Otherwise generate a stable ID from the item name.
+        return clean(item) || slug(itemName);
     }
 
     function isOldGreyhavenSmokedFishAlias(price) {
@@ -132,8 +134,6 @@
             .replace(/\s+contraband$/i, '');
     }
 
-    // Extract the first actual price instead of joining every
-    // digit found in an element's text.
     function money(value) {
         if (value == null) return null;
 
@@ -141,15 +141,12 @@
 
         if (!text || /not sold here/i.test(text)) return null;
 
-        // A dash by itself means no price is available.
         if (/^[—–-]+$/.test(text)) return null;
 
-        // Prefer a number next to a currency symbol.
         const currencyMatch = text.match(
             /[$£€]\s*([\d,]+(?:\.\d+)?)/ 
         );
 
-        // Fall back to the first number if no currency symbol exists.
         const match = currencyMatch || text.match(
             /([\d,]+(?:\.\d+)?)/
         );
@@ -199,7 +196,6 @@
         return 'Updated ' + new Date(time).toLocaleString();
     }
 
-    // Keep only the newest record for each destination/item/category.
     function keepNewestPrices(prices) {
         const unique = new Map();
 
@@ -207,7 +203,6 @@
             if (isExcludedGreyhavenItem(price)) return;
             if (isOldGreyhavenSmokedFishAlias(price)) return;
 
-            // Ignore records that contain no usable price.
             if (price.buyPrice == null && price.sellPrice == null) return;
 
             const key = observationKey(price);
@@ -224,7 +219,6 @@
         return [...unique.values()];
     }
 
-    // Remove duplicate rows before uploading.
     function keepNewestObservations(observations) {
         const unique = new Map();
 
@@ -252,18 +246,24 @@
             const nameElement = row.querySelector('.tr-good b');
             const idElement = row.querySelector('input[name="good"]');
 
-            if (!nameElement || !idElement) return;
+            // Some wanted-here listings do not have a hidden item ID.
+            // We now use the visible item name as a fallback.
+            if (!nameElement) return;
 
             const itemName = clean(nameElement.textContent);
+
+            const itemId = canonicalItemId(
+                destination.id,
+                idElement?.value || '',
+                itemName
+            );
+
+            if (!itemId) return;
 
             const observation = {
                 destination: destination.id,
                 destinationName: destination.name,
-                item: canonicalItemId(
-                    destination.id,
-                    idElement.value,
-                    itemName
-                ),
+                item: itemId,
                 itemName,
                 category: 'market',
                 buyPrice: null,
@@ -285,7 +285,13 @@
 
             observation.sellPrice = money(sellElement?.textContent);
 
-            observations.push(observation);
+            // Keep the row if at least one usable price exists.
+            if (
+                observation.buyPrice !== null ||
+                observation.sellPrice !== null
+            ) {
+                observations.push(observation);
+            }
         });
 
         // Speciality shop prices
@@ -314,7 +320,9 @@
 
             if (isExcludedGreyhavenItem(observation)) return;
 
-            observations.push(observation);
+            if (observation.buyPrice !== null) {
+                observations.push(observation);
+            }
         });
 
         return keepNewestObservations(observations);
@@ -413,7 +421,10 @@
             const changed = [];
 
             if (!observations.length) {
-                setStatus('No prices found. Make sure the travel page has loaded.', 'error');
+                setStatus(
+                    'No prices found. Make sure the travel page has loaded.',
+                    'error'
+                );
                 return;
             }
 
@@ -432,7 +443,6 @@
 
                 const previous = GM_getValue(key, null);
 
-                // Manual scan deliberately bypasses the saved signature.
                 if (manual || previous !== signature) {
                     changed.push({
                         ...observation,
@@ -1118,7 +1128,7 @@
         setInterval(() => scanAndUpload(false), SCAN_INTERVAL);
         setInterval(() => refreshPrices(false), REFRESH_INTERVAL);
 
-        console.log('[Flock Tracker] Version 1.6.0 started.');
+        console.log('[Flock Tracker] Version 1.7.0 started.');
     }
 
     start();
