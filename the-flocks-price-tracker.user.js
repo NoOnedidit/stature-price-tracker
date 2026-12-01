@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         The Flock's Price Tracker
 // @namespace    stature-price-tracker
-// @version      1.8.1
-// @description  Automatically collect and share STATURE abroad prices
+// @version      2.0.0
+// @description  Shows current-location trading opportunities and best resale destinations
 // @match        https://playstature.com/travel.php*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
@@ -34,7 +34,8 @@
 
     let scanInProgress = false;
     let sharedPrices = [];
-    let selectedDestination = 'all';
+    let currentLocationPrices = [];
+    let currentLocation = null;
     let historyRequestId = 0;
 
     // --------------------------------------------------
@@ -70,8 +71,6 @@
             return 'smoked_fish';
         }
 
-        // Use the game's item ID when available.
-        // Otherwise generate a stable ID from the item name.
         return clean(item) || slug(itemName);
     }
 
@@ -231,7 +230,7 @@
     }
 
     // --------------------------------------------------
-    // COLLECT PRICES
+    // COLLECT PRICES FROM CURRENT LOCATION
     // --------------------------------------------------
 
     function collectPrices() {
@@ -247,7 +246,7 @@
             const idElement = row.querySelector('input[name="good"]');
 
             // Some wanted-here listings do not have a hidden item ID.
-            // We now use the visible item name as a fallback.
+            // Use the visible item name as a fallback.
             if (!nameElement) return;
 
             const itemName = clean(nameElement.textContent);
@@ -285,7 +284,6 @@
 
             observation.sellPrice = money(sellElement?.textContent);
 
-            // Keep the row if at least one usable price exists.
             if (
                 observation.buyPrice !== null ||
                 observation.sellPrice !== null
@@ -418,6 +416,12 @@
 
         try {
             const observations = collectPrices();
+
+            currentLocationPrices = observations;
+            currentLocation = getDestination();
+
+            renderPrices();
+
             const changed = [];
 
             if (!observations.length) {
@@ -641,9 +645,9 @@
                 </div>
 
                 <div class="st-controls">
-                    <select id="stature-destination-filter">
-                        <option value="all">All destinations</option>
-                    </select>
+                    <div class="st-current-location" id="stature-current-location">
+                        Detecting current location...
+                    </div>
 
                     <button id="stature-refresh-button">
                         Refresh Prices
@@ -666,7 +670,7 @@
                 </div>
 
                 <div class="st-price-count" id="stature-price-count">
-                    Loading shared prices...
+                    Loading current location...
                 </div>
 
                 <div class="st-prices" id="stature-shared-prices">
@@ -772,14 +776,41 @@
                 padding: 9px;
             }
 
-            #stature-tracker-panel select {
+            #stature-tracker-panel .st-current-location {
                 flex: 1 1 100%;
-                min-width: 0;
-                background: #343b46;
-                color: white;
-                border: 1px solid #59616e;
-                border-radius: 5px;
-                padding: 7px;
+                color: #8fc7ff;
+                font-weight: bold;
+                padding: 3px 1px;
+            }
+
+            #stature-tracker-panel .st-opportunity {
+                padding: 8px 4px;
+                border-bottom: 1px solid #353b44;
+            }
+
+            #stature-tracker-panel .st-opportunity-name {
+                font-weight: bold;
+                margin-bottom: 4px;
+            }
+
+            #stature-tracker-panel .st-opportunity-detail {
+                color: #c4cbd4;
+                font-size: 11px;
+                line-height: 1.5;
+            }
+
+            #stature-tracker-panel .st-profit {
+                color: #7ee787;
+                font-weight: bold;
+            }
+
+            #stature-tracker-panel .st-loss {
+                color: #ff9b9b;
+                font-weight: bold;
+            }
+
+            #stature-tracker-panel .st-no-route {
+                color: #aab3bf;
                 font-size: 11px;
             }
 
@@ -941,13 +972,6 @@
                 padding: 0 10px 10px;
             }
 
-            #stature-tracker-panel .st-destination {
-                padding: 8px 3px 5px;
-                color: #8fc7ff;
-                font-weight: bold;
-                border-bottom: 1px solid #454b55;
-            }
-
             #stature-tracker-panel .st-section {
                 padding: 7px 4px 4px;
                 margin-top: 5px;
@@ -956,27 +980,6 @@
                 font-weight: bold;
                 text-transform: uppercase;
                 letter-spacing: .5px;
-            }
-
-            #stature-tracker-panel .st-item {
-                padding: 7px 3px;
-                border-bottom: 1px solid #353b44;
-            }
-
-            #stature-tracker-panel .st-item-name {
-                font-weight: bold;
-                margin-bottom: 3px;
-            }
-
-            #stature-tracker-panel .st-item-prices {
-                color: #c4cbd4;
-                font-size: 11px;
-            }
-
-            #stature-tracker-panel .st-item-time {
-                color: #8793a1;
-                font-size: 10px;
-                margin-top: 3px;
             }
 
             #stature-tracker-panel .st-footer {
@@ -1100,13 +1103,6 @@
         ).addEventListener('click', () => scanAndUpload(true));
 
         document.getElementById(
-            'stature-destination-filter'
-        ).addEventListener('change', event => {
-            selectedDestination = event.target.value;
-            renderPrices();
-        });
-
-        document.getElementById(
             'stature-item-search'
         ).addEventListener('input', () => {
             renderSearchResults();
@@ -1200,6 +1196,7 @@
         }
 
         container.style.display = 'block';
+
         const loading = document.createElement('div');
         loading.className = 'st-search-empty';
         loading.textContent = 'Loading historical highs and lows...';
@@ -1213,7 +1210,10 @@
 
             if (requestId !== historyRequestId) return;
 
-            const history = Array.isArray(response.history) ? response.history : [];
+            const history = Array.isArray(response.history)
+                ? response.history
+                : [];
+
             container.innerHTML = '';
 
             const dropdown = document.createElement('details');
@@ -1226,6 +1226,7 @@
             const content = document.createElement('div');
             content.className = 'st-history-content';
             dropdown.appendChild(content);
+
             container.appendChild(dropdown);
 
             if (!history.length) {
@@ -1242,7 +1243,11 @@
 
                 const name = document.createElement('div');
                 name.className = 'st-history-name';
-                name.textContent = `${record.itemName || record.item} · ${record.destinationName || record.destination} · ${record.category === 'speciality_shop' ? 'Speciality Shop' : 'Market'}`;
+                name.textContent =
+                    `${record.itemName || record.item} · ` +
+                    `${record.destinationName || record.destination} · ` +
+                    `${record.category === 'speciality_shop' ? 'Speciality Shop' : 'Market'}`;
+
                 card.appendChild(name);
 
                 addHistoryLine(card, 'Lowest buy', record.buyLow);
@@ -1252,12 +1257,16 @@
 
                 content.appendChild(card);
             });
+
         } catch (error) {
             if (requestId !== historyRequestId) return;
+
             container.innerHTML = '';
+
             const message = document.createElement('div');
             message.className = 'st-search-empty';
             message.textContent = 'Could not load history: ' + error.message;
+
             container.appendChild(message);
         }
     }
@@ -1277,10 +1286,13 @@
 
         const date = document.createElement('span');
         date.className = 'st-history-date';
+
         const time = Date.parse(extreme.observedAt || '');
+
         date.textContent = Number.isFinite(time)
             ? new Date(time).toLocaleString()
             : 'Date unavailable';
+
         value.appendChild(date);
 
         row.appendChild(name);
@@ -1292,6 +1304,7 @@
         const heading = document.createElement('div');
         heading.className = 'st-search-heading';
         heading.textContent = headingText;
+
         container.appendChild(heading);
 
         if (!prices.length) {
@@ -1308,16 +1321,22 @@
 
             const location = document.createElement('div');
             location.className = 'st-search-location';
+
             location.textContent =
                 (price.destinationName || price.destination || 'Unknown') +
-                (price.category === 'speciality_shop' ? ' · Speciality Shop' : ' · Market');
+                (price.category === 'speciality_shop'
+                    ? ' · Speciality Shop'
+                    : ' · Market');
 
             const detail = document.createElement('div');
             detail.className = 'st-search-detail';
 
             const amount = document.createElement('span');
             amount.textContent = formatPrice(price[priceField]);
-            if (index === 0) amount.className = 'st-search-best';
+
+            if (index === 0) {
+                amount.className = 'st-search-best';
+            }
 
             const timestamp = document.createElement('span');
             timestamp.className = 'st-search-time';
@@ -1341,11 +1360,12 @@
 
     function formatPrice(value) {
         if (value == null || !Number.isFinite(Number(value))) return '—';
+
         return '£' + Number(value).toLocaleString();
     }
 
     // --------------------------------------------------
-    // DISPLAY SHARED PRICES
+    // CURRENT LOCATION TRADING OPPORTUNITIES
     // --------------------------------------------------
 
     function renderPrices() {
@@ -1357,156 +1377,211 @@
             'stature-price-count'
         );
 
-        const filter = document.getElementById(
-            'stature-destination-filter'
+        const locationLabel = document.getElementById(
+            'stature-current-location'
         );
 
-        if (!container || !count || !filter) return;
+        if (!container || !count) return;
 
         renderSearchResults();
 
-        const destinations = [
-            ...new Map(
-                sharedPrices.map(price => [
-                    slug(price.destination),
-                    price.destinationName || price.destination
-                ])
-            )
-        ].sort((a, b) => String(a[1]).localeCompare(String(b[1])));
+        currentLocation = getDestination() || currentLocation;
 
-        const currentSelection = selectedDestination;
-
-        filter.innerHTML =
-            '<option value="all">All destinations</option>';
-
-        destinations.forEach(([id, name]) => {
-            const option = document.createElement('option');
-            option.value = id;
-            option.textContent = name;
-            filter.appendChild(option);
-        });
-
-        filter.value = currentSelection;
-
-        if (filter.value !== currentSelection) {
-            selectedDestination = 'all';
-            filter.value = 'all';
+        if (locationLabel) {
+            locationLabel.textContent = currentLocation
+                ? `CURRENT LOCATION: ${currentLocation.name}`
+                : 'Current location could not be detected';
         }
 
-        const filtered = sharedPrices.filter(price => {
-            return selectedDestination === 'all' ||
-                slug(price.destination) === selectedDestination;
-        });
+        if (!currentLocation) {
+            count.textContent = 'Waiting for current location';
 
-        count.textContent = `${filtered.length} shared price entries`;
+            container.textContent =
+                'Open a destination market page to see available trading opportunities.';
 
-        if (!filtered.length) {
-            container.textContent = 'No shared prices available yet.';
             return;
         }
 
-        const grouped = {};
+        const localPrices = currentLocationPrices.length
+            ? currentLocationPrices
+            : collectPrices();
 
-        filtered.forEach(price => {
-            const destination =
-                price.destinationName || price.destination || 'Unknown';
+        currentLocationPrices = localPrices;
 
-            if (!grouped[destination]) {
-                grouped[destination] = {
-                    market: [],
-                    contraband: [],
-                    speciality_shop: []
-                };
-            }
+        // Only include items that have an actual buy or sell price
+        // at the currently visited location.
+        const buyable = localPrices.filter(
+            price => price.buyPrice != null
+        );
 
-            if (isContraband(price)) {
-                grouped[destination].contraband.push(price);
-            } else if (price.category === 'speciality_shop') {
-                grouped[destination].speciality_shop.push(price);
-            } else {
-                grouped[destination].market.push(price);
-            }
-        });
+        const sellable = localPrices.filter(
+            price => price.sellPrice != null
+        );
+
+        count.textContent =
+            `${buyable.length} buyable · ${sellable.length} sellable items available here`;
 
         container.innerHTML = '';
 
-        function addSection(destinationContainer, title, items) {
-            if (!items.length) return;
+        // --------------------------------------------------
+        // BUY HERE -> BEST PLACE TO SELL
+        // --------------------------------------------------
 
-            const heading = document.createElement('div');
-            heading.className = 'st-section';
-            heading.textContent = title;
-            destinationContainer.appendChild(heading);
+        const buySection = document.createElement('div');
 
-            items.sort((a, b) =>
-                displayItemName(a).localeCompare(displayItemName(b))
-            );
+        const buyHeading = document.createElement('div');
+        buyHeading.className = 'st-section';
+        buyHeading.textContent = 'Buy here → best place to sell';
 
-            items.forEach(price => {
-                const item = document.createElement('div');
-                item.className = 'st-item';
+        buySection.appendChild(buyHeading);
 
-                const name = document.createElement('div');
-                name.className = 'st-item-name';
-                name.textContent = displayItemName(price);
+        if (!buyable.length) {
+            const empty = document.createElement('div');
+            empty.className = 'st-no-route';
+            empty.textContent = 'No items currently available to buy here.';
 
-                const prices = document.createElement('div');
-                prices.className = 'st-item-prices';
-
-                const buy = price.buyPrice == null
-                    ? '—'
-                    : formatPrice(price.buyPrice);
-
-                const sell = price.sellPrice == null
-                    ? '—'
-                    : formatPrice(price.sellPrice);
-
-                prices.textContent =
-                    price.category === 'speciality_shop'
-                        ? `Shop price: ${buy}`
-                        : `Buy: ${buy}  |  Sell: ${sell}`;
-
-                const timestamp = document.createElement('div');
-                timestamp.className = 'st-item-time';
-                timestamp.textContent = formatObservedAt(price);
-
-                item.appendChild(name);
-                item.appendChild(prices);
-                item.appendChild(timestamp);
-
-                destinationContainer.appendChild(item);
-            });
+            buySection.appendChild(empty);
         }
 
-        Object.keys(grouped).sort().forEach(destination => {
-            const destinationContainer = document.createElement('div');
+        buyable
+            .slice()
+            .sort((a, b) =>
+                displayItemName(a).localeCompare(displayItemName(b))
+            )
+            .forEach(localItem => {
+                const itemName = displayItemName(localItem);
+                const itemKey = normaliseItemName(itemName);
+                const buyPrice = Number(localItem.buyPrice);
 
-            const heading = document.createElement('div');
-            heading.className = 'st-destination';
-            heading.textContent = destination;
+                // Find the highest recorded sell price at another location.
+                const possibleSales = sharedPrices.filter(remote => {
+                    return normaliseItemName(displayItemName(remote)) === itemKey &&
+                        slug(remote.destinationName || remote.destination) !== currentLocation.id &&
+                        remote.sellPrice != null &&
+                        remote.category !== 'speciality_shop';
+                });
 
-            destinationContainer.appendChild(heading);
+                possibleSales.sort(
+                    (a, b) => Number(b.sellPrice) - Number(a.sellPrice)
+                );
 
-            addSection(
-                destinationContainer,
-                'Market',
-                grouped[destination].market
-            );
+                const best = possibleSales[0];
 
-            addSection(
-                destinationContainer,
-                'Contraband',
-                grouped[destination].contraband
-            );
+                const card = document.createElement('div');
+                card.className = 'st-opportunity';
 
-            addSection(
-                destinationContainer,
-                'Speciality Shop',
-                grouped[destination].speciality_shop
-            );
+                const name = document.createElement('div');
+                name.className = 'st-opportunity-name';
+                name.textContent = itemName;
 
-            container.appendChild(destinationContainer);
-        });
+                card.appendChild(name);
+
+                const detail = document.createElement('div');
+                detail.className = 'st-opportunity-detail';
+                detail.textContent = `Buy here: ${formatPrice(buyPrice)}`;
+
+                card.appendChild(detail);
+
+                const route = document.createElement('div');
+                route.className = 'st-opportunity-detail';
+
+                if (best) {
+                    const profit = Number(best.sellPrice) - buyPrice;
+
+                    route.textContent =
+                        `Best sale: ${best.destinationName || best.destination} · ` +
+                        `${formatPrice(best.sellPrice)} · `;
+
+                    const profitSpan = document.createElement('span');
+
+                    profitSpan.className = profit >= 0
+                        ? 'st-profit'
+                        : 'st-loss';
+
+                    profitSpan.textContent =
+                        `Profit per item: ${profit >= 0 ? '+' : ''}${formatPrice(profit)}`;
+
+                    route.appendChild(profitSpan);
+
+                    const updated = document.createElement('div');
+                    updated.className = 'st-search-time';
+                    updated.textContent =
+                        `Destination price ${formatObservedAt(best).toLowerCase()}`;
+
+                    card.appendChild(route);
+                    card.appendChild(updated);
+
+                } else {
+                    route.className = 'st-no-route';
+                    route.textContent =
+                        'No sell price recorded at another location yet.';
+
+                    card.appendChild(route);
+                }
+
+                buySection.appendChild(card);
+            });
+
+        container.appendChild(buySection);
+
+        // --------------------------------------------------
+        // ITEMS THAT CAN BE SOLD AT CURRENT LOCATION
+        // --------------------------------------------------
+
+        const sellSection = document.createElement('div');
+
+        const sellHeading = document.createElement('div');
+        sellHeading.className = 'st-section';
+        sellHeading.textContent = 'Items you can sell here';
+
+        sellSection.appendChild(sellHeading);
+
+        if (!sellable.length) {
+            const empty = document.createElement('div');
+            empty.className = 'st-no-route';
+            empty.textContent = 'No items currently wanted for sale here.';
+
+            sellSection.appendChild(empty);
+        }
+
+        sellable
+            .slice()
+            .sort((a, b) =>
+                displayItemName(a).localeCompare(displayItemName(b))
+            )
+            .forEach(localItem => {
+                const card = document.createElement('div');
+                card.className = 'st-opportunity';
+
+                const name = document.createElement('div');
+                name.className = 'st-opportunity-name';
+                name.textContent = displayItemName(localItem);
+
+                const detail = document.createElement('div');
+                detail.className = 'st-opportunity-detail';
+                detail.textContent =
+                    `Sell here for: ${formatPrice(localItem.sellPrice)}`;
+
+                card.appendChild(name);
+                card.appendChild(detail);
+
+                sellSection.appendChild(card);
+            });
+
+        container.appendChild(sellSection);
+
+        // --------------------------------------------------
+        // PROFIT CALCULATION NOTE
+        // --------------------------------------------------
+
+        const note = document.createElement('div');
+        note.className = 'st-no-route';
+        note.style.padding = '10px 4px';
+
+        note.textContent =
+            'Profit is calculated per item as the destination sell price minus the buy price here. It does not include travel costs or fees.';
+
+        container.appendChild(note);
     }
 
     // --------------------------------------------------
@@ -1522,7 +1597,7 @@
         setInterval(() => scanAndUpload(false), SCAN_INTERVAL);
         setInterval(() => refreshPrices(false), REFRESH_INTERVAL);
 
-        console.log('[Flock Tracker] Version 1.9.1 started.');
+        console.log('[Flock Tracker] Version 2.0.0 started.');
     }
 
     start();
