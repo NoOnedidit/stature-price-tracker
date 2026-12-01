@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         The Flock's Price Tracker
 // @namespace    stature-price-tracker
-// @version      1.7.0
+// @version      1.8.0
 // @description  Automatically collect and share STATURE abroad prices
 // @match        https://playstature.com/travel.php*
 // @grant        GM_xmlhttpRequest
@@ -36,6 +36,7 @@
     let scanInProgress = false;
     let sharedPrices = [];
     let selectedDestination = 'all';
+    let historyRequestId = 0;
 
     // --------------------------------------------------
     // HELPERS
@@ -70,8 +71,6 @@
             return 'smoked_fish';
         }
 
-        // Use the game's item ID when available.
-        // Otherwise generate a stable ID from the item name.
         return clean(item) || slug(itemName);
     }
 
@@ -140,11 +139,10 @@
         const text = clean(value);
 
         if (!text || /not sold here/i.test(text)) return null;
-
         if (/^[—–-]+$/.test(text)) return null;
 
         const currencyMatch = text.match(
-            /[$£€]\s*([\d,]+(?:\.\d+)?)/ 
+            /[$£€]\s*([\d,]+(?:\.\d+)?)/
         );
 
         const match = currencyMatch || text.match(
@@ -247,7 +245,6 @@
             const idElement = row.querySelector('input[name="good"]');
 
             // Some wanted-here listings do not have a hidden item ID.
-            // We now use the visible item name as a fallback.
             if (!nameElement) return;
 
             const itemName = clean(nameElement.textContent);
@@ -285,7 +282,6 @@
 
             observation.sellPrice = money(sellElement?.textContent);
 
-            // Keep the row if at least one usable price exists.
             if (
                 observation.buyPrice !== null ||
                 observation.sellPrice !== null
@@ -654,6 +650,17 @@
                     </button>
                 </div>
 
+                <div class="st-search-wrap">
+                    <input
+                        type="search"
+                        id="stature-item-search"
+                        placeholder="Search an item (e.g. Smoked Fish)..."
+                        autocomplete="off"
+                    >
+                    <div class="st-search-results" id="stature-search-results"></div>
+                    <div class="st-history-results" id="stature-history-results"></div>
+                </div>
+
                 <div class="st-price-count" id="stature-price-count">
                     Loading shared prices...
                 </div>
@@ -770,6 +777,136 @@
                 border-radius: 5px;
                 padding: 7px;
                 font-size: 11px;
+            }
+
+            #stature-tracker-panel .st-search-wrap {
+                flex: 0 0 auto;
+                padding: 8px 10px 4px;
+                border-bottom: 1px solid #383e47;
+            }
+
+            #stature-tracker-panel #stature-item-search {
+                display: block;
+                width: 100%;
+                box-sizing: border-box;
+                background: #343b46;
+                color: #ffffff;
+                border: 1px solid #59616e;
+                border-radius: 5px;
+                padding: 9px;
+                font-size: 12px;
+                outline: none;
+            }
+
+            #stature-tracker-panel #stature-item-search:focus {
+                border-color: #8fc7ff;
+            }
+
+            #stature-tracker-panel .st-search-results {
+                display: none;
+                max-height: 190px;
+                overflow: auto;
+                margin-top: 6px;
+            }
+
+            #stature-tracker-panel .st-search-item {
+                padding: 7px 3px;
+                border-top: 1px solid #454b55;
+            }
+
+            #stature-tracker-panel .st-search-item-title {
+                color: #8fc7ff;
+                font-weight: bold;
+                margin-bottom: 5px;
+            }
+
+            #stature-tracker-panel .st-search-heading {
+                color: #e4c47a;
+                font-size: 10px;
+                font-weight: bold;
+                text-transform: uppercase;
+                margin: 6px 0 3px;
+            }
+
+            #stature-tracker-panel .st-search-row {
+                display: flex;
+                justify-content: space-between;
+                gap: 8px;
+                padding: 4px 2px;
+                border-bottom: 1px solid #353b44;
+                font-size: 11px;
+            }
+
+            #stature-tracker-panel .st-search-location {
+                min-width: 0;
+                overflow-wrap: anywhere;
+                color: #d7dce3;
+            }
+
+            #stature-tracker-panel .st-search-detail {
+                flex: 0 0 auto;
+                text-align: right;
+                color: #c4cbd4;
+            }
+
+            #stature-tracker-panel .st-search-best {
+                color: #7ee787;
+                font-weight: bold;
+            }
+
+            #stature-tracker-panel .st-search-time {
+                display: block;
+                color: #8793a1;
+                font-size: 9px;
+                margin-top: 2px;
+            }
+
+            #stature-tracker-panel .st-search-empty {
+                color: #aab3bf;
+                font-size: 11px;
+                padding: 6px 2px;
+            }
+
+            #stature-tracker-panel .st-history-results {
+                display: none;
+                max-height: 210px;
+                overflow: auto;
+                margin-top: 7px;
+                border-top: 1px solid #59616e;
+            }
+
+            #stature-tracker-panel .st-history-title {
+                color: #e4c47a;
+                font-size: 11px;
+                font-weight: bold;
+                padding: 7px 2px 4px;
+            }
+
+            #stature-tracker-panel .st-history-card {
+                padding: 7px 3px;
+                border-top: 1px solid #454b55;
+            }
+
+            #stature-tracker-panel .st-history-name {
+                color: #8fc7ff;
+                font-weight: bold;
+                margin-bottom: 4px;
+            }
+
+            #stature-tracker-panel .st-history-line {
+                display: flex;
+                justify-content: space-between;
+                gap: 8px;
+                padding: 3px 1px;
+                color: #c4cbd4;
+                font-size: 10px;
+            }
+
+            #stature-tracker-panel .st-history-date {
+                display: block;
+                color: #8793a1;
+                font-size: 9px;
+                margin-top: 2px;
             }
 
             #stature-tracker-panel .st-price-count {
@@ -950,6 +1087,271 @@
             selectedDestination = event.target.value;
             renderPrices();
         });
+
+        document.getElementById(
+            'stature-item-search'
+        ).addEventListener('input', () => {
+            renderSearchResults();
+            loadPriceHistory();
+        });
+    }
+
+    // --------------------------------------------------
+    // ITEM SEARCH AND PRICE RANKINGS
+    // --------------------------------------------------
+
+    function renderSearchResults() {
+        const input = document.getElementById('stature-item-search');
+        const results = document.getElementById('stature-search-results');
+
+        if (!input || !results) return;
+
+        const query = normaliseItemName(input.value);
+
+        results.innerHTML = '';
+
+        if (!query) {
+            results.style.display = 'none';
+            return;
+        }
+
+        results.style.display = 'block';
+
+        const matches = sharedPrices.filter(price =>
+            normaliseItemName(displayItemName(price)).includes(query)
+        );
+
+        if (!matches.length) {
+            const empty = document.createElement('div');
+            empty.className = 'st-search-empty';
+            empty.textContent = 'No matching items in shared prices yet.';
+            results.appendChild(empty);
+            return;
+        }
+
+        const grouped = new Map();
+
+        matches.forEach(price => {
+            const key = normaliseItemName(displayItemName(price));
+            if (!grouped.has(key)) grouped.set(key, []);
+            grouped.get(key).push(price);
+        });
+
+        [...grouped.entries()]
+            .sort((a, b) => a[0].localeCompare(b[0]))
+            .forEach(([, prices]) => {
+                const itemName = displayItemName(prices[0]);
+                const item = document.createElement('div');
+                item.className = 'st-search-item';
+
+                const title = document.createElement('div');
+                title.className = 'st-search-item-title';
+                title.textContent = itemName;
+                item.appendChild(title);
+
+                const buys = prices
+                    .filter(price => price.buyPrice != null)
+                    .sort((a, b) => Number(a.buyPrice) - Number(b.buyPrice));
+
+                const sells = prices
+                    .filter(price =>
+                        price.category !== 'speciality_shop' &&
+                        price.sellPrice != null
+                    )
+                    .sort((a, b) => Number(b.sellPrice) - Number(a.sellPrice));
+
+                appendRanking(item, 'Cheapest places to buy', buys, 'buyPrice');
+                appendRanking(item, 'Best places to sell', sells, 'sellPrice');
+
+                results.appendChild(item);
+            });
+    }
+
+    // --------------------------------------------------
+    // HISTORICAL PRICE DISPLAY
+    // --------------------------------------------------
+
+    async function loadPriceHistory() {
+        const input = document.getElementById('stature-item-search');
+        const container = document.getElementById('stature-history-results');
+
+        if (!input || !container) return;
+
+        const query = clean(input.value);
+        const requestId = ++historyRequestId;
+
+        container.innerHTML = '';
+
+        if (!query) {
+            container.style.display = 'none';
+            return;
+        }
+
+        container.style.display = 'block';
+
+        const loading = document.createElement('div');
+        loading.className = 'st-search-empty';
+        loading.textContent = 'Loading historical highs and lows...';
+        container.appendChild(loading);
+
+        try {
+            const response = await request(
+                'GET',
+                '/api/history?item=' + encodeURIComponent(query)
+            );
+
+            if (requestId !== historyRequestId) return;
+
+            const history = Array.isArray(response.history)
+                ? response.history
+                : [];
+
+            container.innerHTML = '';
+
+            const title = document.createElement('div');
+            title.className = 'st-history-title';
+            title.textContent = 'All-time price history';
+            container.appendChild(title);
+
+            if (!history.length) {
+                const empty = document.createElement('div');
+                empty.className = 'st-search-empty';
+                empty.textContent =
+                    'No historical observations recorded for this item yet.';
+                container.appendChild(empty);
+                return;
+            }
+
+            history.forEach(record => {
+                const card = document.createElement('div');
+                card.className = 'st-history-card';
+
+                const name = document.createElement('div');
+                name.className = 'st-history-name';
+                name.textContent =
+                    `${record.itemName || record.item} · ` +
+                    `${record.destinationName || record.destination} · ` +
+                    `${record.category === 'speciality_shop' ? 'Speciality Shop' : 'Market'}`;
+
+                card.appendChild(name);
+
+                addHistoryLine(card, 'Lowest buy', record.buyLow);
+                addHistoryLine(card, 'Highest buy', record.buyHigh);
+                addHistoryLine(card, 'Lowest sell', record.sellLow);
+                addHistoryLine(card, 'Highest sell', record.sellHigh);
+
+                container.appendChild(card);
+            });
+
+        } catch (error) {
+            if (requestId !== historyRequestId) return;
+
+            container.innerHTML = '';
+
+            const message = document.createElement('div');
+            message.className = 'st-search-empty';
+            message.textContent =
+                'Could not load history: ' + error.message;
+
+            container.appendChild(message);
+        }
+    }
+
+    function addHistoryLine(container, label, extreme) {
+        if (!extreme || extreme.price == null) return;
+
+        const row = document.createElement('div');
+        row.className = 'st-history-line';
+
+        const name = document.createElement('span');
+        name.textContent = label;
+
+        const value = document.createElement('span');
+        value.textContent = formatPrice(extreme.price);
+        value.style.textAlign = 'right';
+
+        const date = document.createElement('span');
+        date.className = 'st-history-date';
+
+        const time = Date.parse(extreme.observedAt || '');
+
+        date.textContent = Number.isFinite(time)
+            ? new Date(time).toLocaleString()
+            : 'Date unavailable';
+
+        value.appendChild(date);
+
+        row.appendChild(name);
+        row.appendChild(value);
+
+        container.appendChild(row);
+    }
+
+    // --------------------------------------------------
+    // SEARCH RESULT RANKINGS
+    // --------------------------------------------------
+
+    function appendRanking(container, headingText, prices, priceField) {
+        const heading = document.createElement('div');
+        heading.className = 'st-search-heading';
+        heading.textContent = headingText;
+        container.appendChild(heading);
+
+        if (!prices.length) {
+            const empty = document.createElement('div');
+            empty.className = 'st-search-empty';
+            empty.textContent = 'No recorded prices.';
+            container.appendChild(empty);
+            return;
+        }
+
+        prices.forEach((price, index) => {
+            const row = document.createElement('div');
+            row.className = 'st-search-row';
+
+            const location = document.createElement('div');
+            location.className = 'st-search-location';
+            location.textContent =
+                (price.destinationName || price.destination || 'Unknown') +
+                (price.category === 'speciality_shop'
+                    ? ' · Speciality Shop'
+                    : ' · Market');
+
+            const detail = document.createElement('div');
+            detail.className = 'st-search-detail';
+
+            const amount = document.createElement('span');
+            amount.textContent = formatPrice(price[priceField]);
+
+            if (index === 0) {
+                amount.className = 'st-search-best';
+            }
+
+            const timestamp = document.createElement('span');
+            timestamp.className = 'st-search-time';
+            timestamp.textContent = formatObservedAt(price);
+
+            detail.appendChild(amount);
+            detail.appendChild(timestamp);
+
+            if (index === 0) {
+                const best = document.createElement('span');
+                best.className = 'st-search-best';
+                best.textContent = '  BEST';
+                detail.appendChild(best);
+            }
+
+            row.appendChild(location);
+            row.appendChild(detail);
+
+            container.appendChild(row);
+        });
+    }
+
+    function formatPrice(value) {
+        if (value == null || !Number.isFinite(Number(value))) return '—';
+
+        return '£' + Number(value).toLocaleString();
     }
 
     // --------------------------------------------------
@@ -970,6 +1372,8 @@
         );
 
         if (!container || !count || !filter) return;
+
+        renderSearchResults();
 
         const destinations = [
             ...new Map(
@@ -1061,11 +1465,11 @@
 
                 const buy = price.buyPrice == null
                     ? '—'
-                    : '$' + Number(price.buyPrice).toLocaleString();
+                    : formatPrice(price.buyPrice);
 
                 const sell = price.sellPrice == null
                     ? '—'
-                    : '$' + Number(price.sellPrice).toLocaleString();
+                    : formatPrice(price.sellPrice);
 
                 prices.textContent =
                     price.category === 'speciality_shop'
@@ -1128,7 +1532,7 @@
         setInterval(() => scanAndUpload(false), SCAN_INTERVAL);
         setInterval(() => refreshPrices(false), REFRESH_INTERVAL);
 
-        console.log('[Flock Tracker] Version 1.7.0 started.');
+        console.log('[Flock Tracker] Version 1.9.0 started.');
     }
 
     start();
