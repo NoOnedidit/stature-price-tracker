@@ -1,4 +1,3 @@
-
 // ==UserScript==
 // @name         The Flock's Price Tracker
 // @namespace    stature-price-tracker
