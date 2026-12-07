@@ -32,95 +32,6 @@ function rateLimit(req, res, next) {
 
 app.use("/api", rateLimit);
 
-// Calculate historical price extremes.
-async function getPriceExtremes(match = {}, limit = 1000) {
-  const keyFields = {
-    destination: "$destination",
-    item: "$item",
-    category: "$category"
-  };
-
-  async function findExtreme(field, direction) {
-    return observations.aggregate([
-      {
-        $match: {
-          ...match,
-          [field]: { $ne: null, $exists: true }
-        }
-      },
-      {
-        $sort: {
-          [field]: direction,
-          observedAt: direction > 0 ? 1 : -1
-        }
-      },
-      {
-        $group: {
-          _id: keyFields,
-          destinationName: { $first: "$destinationName" },
-          itemName: { $first: "$itemName" },
-          price: { $first: `$${field}` },
-          observedAt: { $first: "$observedAt" }
-        }
-      }
-    ]).toArray();
-  }
-
-  const [buyLow, buyHigh, sellLow, sellHigh] = await Promise.all([
-    findExtreme("buyPrice", 1),
-    findExtreme("buyPrice", -1),
-    findExtreme("sellPrice", 1),
-    findExtreme("sellPrice", -1)
-  ]);
-
-  const combined = new Map();
-
-  function addExtremes(rows, field) {
-    for (const row of rows) {
-      const key = [
-        row._id.destination,
-        row._id.item,
-        row._id.category
-      ].join("|");
-
-      if (!combined.has(key)) {
-        combined.set(key, {
-          destination: row._id.destination,
-          item: row._id.item,
-          category: row._id.category,
-          destinationName: row.destinationName,
-          itemName: row.itemName,
-          buyLow: null,
-          buyHigh: null,
-          sellLow: null,
-          sellHigh: null
-        });
-      }
-
-      combined.get(key)[field] = {
-        price: row.price,
-        observedAt: row.observedAt
-      };
-    }
-  }
-
-  addExtremes(buyLow, "buyLow");
-  addExtremes(buyHigh, "buyHigh");
-  addExtremes(sellLow, "sellLow");
-  addExtremes(sellHigh, "sellHigh");
-
-  let history = [...combined.values()].sort((a, b) =>
-    String(a.itemName).localeCompare(String(b.itemName)) ||
-    String(a.destinationName).localeCompare(String(b.destinationName))
-  );
-
-  if (limit > 0) {
-    history = history.slice(0, limit);
-  }
-
-  return history;
-}
-
 app.get("/", (req, res) => {
   res.json({
     service: "STATURE Price Tracker",
@@ -132,12 +43,144 @@ app.get("/health", (req, res) => {
   res.json({ ok: true });
 });
 
-// Save observations.
+// Calculate the median of an array of numbers.
+function median(values) {
+  if (!values.length) return null;
+
+  const sorted = [...values].sort((a, b) => a - b);
+  const middle = Math.floor(sorted.length / 2);
+
+  if (sorted.length % 2) {
+    return sorted[middle];
+  }
+
+  return (sorted[middle - 1] + sorted[middle]) / 2;
+}
+
+// Exclude prices more than 50% above or below the median.
+function filterReliablePrices(rows, field) {
+  const valid = rows.filter(row =>
+    Number.isFinite(row[field]) && row[field] >= 0
+  );
+
+  if (!valid.length) return [];
+
+  const middle = median(valid.map(row => row[field]));
+
+  if (middle === null || middle === 0) {
+    return valid;
+  }
+
+  const minimum = middle * 0.5;
+  const maximum = middle * 1.5;
+
+  return valid.filter(row =>
+    row[field] >= minimum && row[field] <= maximum
+  );
+}
+
+// Get the lowest and highest reliable historical prices.
+function getFieldExtremes(rows, field) {
+  const reliable = filterReliablePrices(rows, field);
+
+  if (!reliable.length) {
+    return {
+      low: null,
+      high: null
+    };
+  }
+
+  const sorted = [...reliable].sort((a, b) =>
+    a[field] - b[field] ||
+    new Date(a.observedAt) - new Date(b.observedAt)
+  );
+
+  const lowest = sorted[0];
+
+  const highest = [...reliable].sort((a, b) =>
+    b[field] - a[field] ||
+    new Date(a.observedAt) - new Date(b.observedAt)
+  )[0];
+
+  return {
+    low: {
+      price: lowest[field],
+      observedAt: lowest.observedAt
+    },
+    high: {
+      price: highest[field],
+      observedAt: highest.observedAt
+    }
+  };
+}
+
+// Build historical extremes, merging duplicate item IDs.
+async function getPriceExtremes(match = {}) {
+  const pipeline = [
+    { $match: match },
+    {
+      $group: {
+        _id: {
+          destination: "$destination",
+          itemNameKey: {
+            $toLower: {
+              $trim: {
+                input: {
+                  $ifNull: ["$itemName", "$item"]
+                }
+              }
+            }
+          },
+          category: "$category"
+        },
+        destinationName: { $first: "$destinationName" },
+        itemName: { $first: "$itemName" },
+        itemIds: { $addToSet: "$item" },
+        rows: {
+          $push: {
+            buyPrice: "$buyPrice",
+            sellPrice: "$sellPrice",
+            observedAt: "$observedAt"
+          }
+        }
+      }
+    },
+    { $sort: { "_id.itemNameKey": 1, "_id.destination": 1 } }
+  ];
+
+  const groups = await observations.aggregate(pipeline).toArray();
+
+  const history = [];
+
+  for (const group of groups) {
+    const buy = getFieldExtremes(group.rows, "buyPrice");
+    const sell = getFieldExtremes(group.rows, "sellPrice");
+
+    history.push({
+      destination: group._id.destination,
+      destinationName: group.destinationName,
+      item: group.itemIds[0] || group._id.itemNameKey,
+      itemIds: group.itemIds,
+      itemName: group.itemName || group._id.itemNameKey,
+      category: group._id.category,
+      buyLow: buy.low,
+      buyHigh: buy.high,
+      sellLow: sell.low,
+      sellHigh: sell.high
+    });
+  }
+
+  return history;
+}
+
+// Save price observations.
 app.post("/api/observations", async (req, res) => {
   try {
     const incoming = req.body.observations;
 
-    if (!Array.isArray(incoming) || incoming.length === 0 || incoming.length > 100) {
+    if (!Array.isArray(incoming) ||
+        incoming.length === 0 ||
+        incoming.length > 100) {
       return res.status(400).json({
         error: "Send between 1 and 100 observations"
       });
@@ -153,20 +196,28 @@ app.post("/api/observations", async (req, res) => {
       item.destination.length <= 80 &&
       item.item.length <= 100 &&
       ["market", "speciality_shop"].includes(item.category) &&
-      (item.buyPrice === null || (Number.isFinite(item.buyPrice) && item.buyPrice >= 0)) &&
-      (item.sellPrice === null || (Number.isFinite(item.sellPrice) && item.sellPrice >= 0)) &&
+      (item.buyPrice === null ||
+        (Number.isFinite(item.buyPrice) && item.buyPrice >= 0)) &&
+      (item.sellPrice === null ||
+        (Number.isFinite(item.sellPrice) && item.sellPrice >= 0)) &&
       (item.buyPrice !== null || item.sellPrice !== null)
     );
 
-    if (valid.length === 0) {
-      return res.status(400).json({ error: "No valid observations" });
+    if (!valid.length) {
+      return res.status(400).json({
+        error: "No valid observations"
+      });
     }
 
     const documents = valid.map(item => ({
       destination: item.destination,
-      destinationName: String(item.destinationName || item.destination).slice(0, 100),
+      destinationName: String(
+        item.destinationName || item.destination
+      ).slice(0, 100),
       item: item.item,
-      itemName: String(item.itemName || item.item).slice(0, 100),
+      itemName: String(
+        item.itemName || item.item
+      ).slice(0, 100),
       category: item.category,
       buyPrice: item.buyPrice ?? null,
       sellPrice: item.sellPrice ?? null,
@@ -227,7 +278,7 @@ app.get("/api/prices", async (req, res) => {
   }
 });
 
-// Historical highs and lows for a searched item.
+// Historical extremes for a searched item.
 app.get("/api/history", async (req, res) => {
   try {
     const match = {};
@@ -249,7 +300,7 @@ app.get("/api/history", async (req, res) => {
       match.destination = String(req.query.destination).slice(0, 80);
     }
 
-    const history = await getPriceExtremes(match, 1000);
+    const history = await getPriceExtremes(match);
 
     res.json({
       ok: true,
@@ -264,10 +315,10 @@ app.get("/api/history", async (req, res) => {
   }
 });
 
-// NEW: Retrieve historical extremes for ALL items and destinations.
+// All historical extremes in one request.
 app.get("/api/extremes", async (req, res) => {
   try {
-    const history = await getPriceExtremes({}, 0);
+    const history = await getPriceExtremes();
 
     res.json({
       ok: true,
