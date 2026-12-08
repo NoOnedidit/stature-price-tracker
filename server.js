@@ -271,11 +271,19 @@ app.post("/api/player-status", async (req, res) => {
     const arrives = Number(travel.arrives);
     const nowSeconds = Math.floor(Date.now() / 1000);
 
-    if (!/^[a-z0-9_-]{1,80}$/.test(city) || state !== "outbound" ||
+    if (!/^[a-z0-9_-]{1,80}$/.test(city) ||
+        !["outbound", "inbound"].includes(state) ||
         !Number.isInteger(departed) || !Number.isInteger(arrives) ||
         arrives <= departed) {
-      return res.status(400).json({ error: "Invalid outbound travel data" });
+      return res.status(400).json({ error: "Invalid travel data" });
     }
+
+    // STATURE reports the city being travelled from/to in `travel.city`.
+    // Outbound journeys count toward that city. Inbound journeys are returns
+    // to the player's home destination, configured with HOME_DESTINATION.
+    const homeDestination = String(process.env.HOME_DESTINATION || "greyhaven")
+      .trim().toLowerCase();
+    const destination = state === "inbound" ? homeDestination : city;
 
     // Do not count journeys that have already arrived or have not yet departed.
     if (arrives <= nowSeconds || departed > nowSeconds + 300) {
@@ -289,7 +297,8 @@ app.post("/api/player-status", async (req, res) => {
       {
         $set: {
           playerId,
-          city,
+          city: destination,
+          travelCity: city,
           state,
           departed,
           arrives,
@@ -299,7 +308,13 @@ app.post("/api/player-status", async (req, res) => {
       { upsert: true }
     );
 
-    res.json({ ok: true, travelling: true, city, updatedAt });
+    res.json({
+      ok: true,
+      travelling: true,
+      destination,
+      direction: state,
+      updatedAt
+    });
   } catch (error) {
     console.error(error);
     res.status(500).json({ error: "Could not save player status" });
@@ -315,7 +330,7 @@ app.get("/api/player-status", async (req, res) => {
     const destinations = await playerStatuses.aggregate([
       {
         $match: {
-          state: "outbound",
+          state: { $in: ["outbound", "inbound"] },
           arrives: { $gt: nowSeconds },
           departed: { $lte: nowSeconds },
           updatedAt: { $gte: staleBefore }
