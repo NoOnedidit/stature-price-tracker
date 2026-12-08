@@ -11,6 +11,7 @@ app.use(express.json({ limit: "100kb" }));
 let db;
 let observations;
 let playerStatuses;
+let hospitalStatuses;
 
 const rateLimits = new Map();
 
@@ -373,6 +374,192 @@ app.delete("/api/player-status", async (req, res) => {
   }
 });
 
+
+// --------------------------------------------------
+// FLOCK HOSPITAL WATCH
+// --------------------------------------------------
+
+function hospitalProfileUrl(playerId) {
+  return `https://playstature.com/index.php?page=profile&id=${encodeURIComponent(playerId)}`;
+}
+
+async function sendHospitalDiscordAlert(playerId, until) {
+  const webhookUrl = process.env.DISCORD_WEBHOOK_URL;
+  if (!webhookUrl) return { sent: false, reason: "webhook_not_configured" };
+
+  const detectedAt = Math.floor(Date.now() / 1000);
+  const embed = {
+    title: "🏥 Flock member hospitalised",
+    description: `[Player #${playerId}](${hospitalProfileUrl(playerId)}) has entered hospital.`,
+    color: 0xD94B4B,
+    fields: [
+      {
+        name: "Estimated release",
+        value: `<t:${until}:F> · <t:${until}:R>`,
+        inline: false
+      },
+      {
+        name: "Detected",
+        value: `<t:${detectedAt}:F>`,
+        inline: false
+      }
+    ],
+    footer: { text: "Flock Hospital Watch" }
+  };
+
+  const response = await fetch(webhookUrl, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      embeds: [embed],
+      allowed_mentions: { parse: [] }
+    })
+  });
+
+  if (!response.ok) {
+    const detail = await response.text().catch(() => "");
+    throw new Error(`Discord webhook returned HTTP ${response.status}${detail ? `: ${detail.slice(0, 200)}` : ""}`);
+  }
+  return { sent: true };
+}
+
+// Receive a participating player's own hospital state. API keys must never be sent here.
+// The client verifies that the key belongs to a member of The Flock before reporting.
+app.post("/api/hospital-status", async (req, res) => {
+  try {
+    const playerId = String(req.body?.playerId ?? "").trim();
+    const state = String(req.body?.state ?? "").trim().toLowerCase();
+    const untilValue = req.body?.until;
+
+    if (!/^[a-zA-Z0-9_-]{1,80}$/.test(playerId)) {
+      return res.status(400).json({ error: "A valid playerId is required" });
+    }
+    if (!["hospital", "okay"].includes(state)) {
+      return res.status(400).json({ error: "state must be hospital or okay" });
+    }
+
+    let until = null;
+    if (state === "hospital") {
+      until = Number(untilValue);
+      if (!Number.isSafeInteger(until) || until <= 0) {
+        return res.status(400).json({ error: "A valid hospital release timestamp is required" });
+      }
+    }
+
+    const now = new Date();
+    const existing = await hospitalStatuses.findOne({ playerId });
+    const wasHospital = existing?.state === "hospital";
+    const startingEpisode = state === "hospital" && !wasHospital;
+
+    if (state === "okay") {
+      await hospitalStatuses.updateOne(
+        { playerId },
+        {
+          $set: {
+            playerId,
+            state: "okay",
+            until: null,
+            updatedAt: now
+          },
+          $unset: {
+            episodeStartedAt: "",
+            notificationSentAt: ""
+          }
+        },
+        { upsert: true }
+      );
+      return res.json({ ok: true, state: "okay", notified: false });
+    }
+
+    const episodeStartedAt = startingEpisode
+      ? now
+      : (existing?.episodeStartedAt || now);
+
+    await hospitalStatuses.updateOne(
+      { playerId },
+      {
+        $set: {
+          playerId,
+          state: "hospital",
+          until,
+          episodeStartedAt,
+          updatedAt: now
+        },
+      },
+      { upsert: true }
+    );
+
+    // Send only once per continuous hospital episode. If Discord is unavailable,
+    // notificationSentAt remains unset and the next client report retries it.
+    const latest = await hospitalStatuses.findOne({ playerId });
+    let notified = Boolean(latest?.notificationSentAt);
+
+    if (!notified) {
+      try {
+        const result = await sendHospitalDiscordAlert(playerId, until);
+        if (result.sent) {
+          await hospitalStatuses.updateOne(
+            { playerId, state: "hospital" },
+            { $set: { notificationSentAt: new Date() } }
+          );
+          notified = true;
+        }
+      } catch (discordError) {
+        console.error("Hospital Watch Discord notification failed:", discordError.message);
+        return res.status(502).json({
+          ok: false,
+          state: "hospital",
+          saved: true,
+          notified: false,
+          error: "Hospital status saved, but Discord notification failed; it will be retried."
+        });
+      }
+    }
+
+    res.json({
+      ok: true,
+      state: "hospital",
+      until,
+      notified,
+      notificationConfigured: Boolean(process.env.DISCORD_WEBHOOK_URL)
+    });
+  } catch (error) {
+    console.error("Hospital Watch report failed:", error);
+    res.status(500).json({ error: "Could not save hospital status" });
+  }
+});
+
+// Return only currently reported hospitalised players; stale reports disappear after 3 minutes.
+app.get("/api/hospital-status", async (req, res) => {
+  try {
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    const staleBefore = new Date(Date.now() - 3 * 60 * 1000);
+    const players = await hospitalStatuses.find({
+      state: "hospital",
+      until: { $gt: nowSeconds },
+      updatedAt: { $gte: staleBefore }
+    }, {
+      projection: { _id: 0, playerId: 1, until: 1, episodeStartedAt: 1, updatedAt: 1 }
+    }).sort({ until: 1 }).limit(200).toArray();
+
+    res.json({
+      ok: true,
+      count: players.length,
+      players: players.map(player => ({
+        playerId: player.playerId,
+        until: player.until,
+        detectedAt: player.episodeStartedAt,
+        updatedAt: player.updatedAt,
+        profileUrl: hospitalProfileUrl(player.playerId)
+      })),
+      asOf: new Date()
+    });
+  } catch (error) {
+    console.error("Hospital Watch roster failed:", error);
+    res.status(500).json({ error: "Could not retrieve hospital status" });
+  }
+});
+
 async function start() {
   const uri = process.env.MONGODB_URI;
   if (!uri) throw new Error("MONGODB_URI environment variable is missing");
@@ -383,6 +570,7 @@ async function start() {
   db = client.db(process.env.DB_NAME || "stature");
   observations = db.collection("price_observations");
   playerStatuses = db.collection("player_statuses");
+  hospitalStatuses = db.collection("hospital_statuses");
 
   await observations.createIndex({
     destination: 1,
@@ -393,6 +581,8 @@ async function start() {
   await observations.createIndex({ itemName: 1, observedAt: -1 });
 
   await playerStatuses.createIndex({ playerId: 1 }, { unique: true });
+  await hospitalStatuses.createIndex({ playerId: 1 }, { unique: true });
+  await hospitalStatuses.createIndex({ state: 1, until: 1, updatedAt: -1 });
   await playerStatuses.createIndex({ city: 1, arrives: 1 });
   await playerStatuses.createIndex(
     { updatedAt: 1 },
