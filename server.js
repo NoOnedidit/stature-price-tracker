@@ -42,11 +42,17 @@ function parseIdSet(value) {
   return new Set(String(value || "").split(",").map(v => v.trim()).filter(Boolean));
 }
 
-function isBanned(playerId, orgId) {
-  const bannedPlayers = parseIdSet(process.env.BAN_PLAYER_IDS);
-  const bannedOrgs = parseIdSet(process.env.BAN_ORG_IDS === undefined ? "23" : process.env.BAN_ORG_IDS);
-  return bannedPlayers.has(String(playerId)) || bannedOrgs.has(String(orgId));
+function isPlayerBanned(playerId) {
+  return parseIdSet(process.env.BAN_PLAYER_IDS).has(String(playerId));
 }
+
+function isOrgBanned(orgId) {
+  const bannedOrgs = parseIdSet(process.env.BAN_ORG_IDS === undefined ? "23" : process.env.BAN_ORG_IDS);
+  return bannedOrgs.has(String(orgId));
+}
+
+const ORG_BANNED_MESSAGE = "This organisation is banned from the price tracker, please reach out to your leader to find out more.";
+const PLAYER_BANNED_MESSAGE = "You are currently banned from accessing the script, please talk to Lamb [95] for more information.";
 
 function tokenSecret() {
   const secret = process.env.ACCESS_TOKEN_SECRET;
@@ -94,8 +100,11 @@ async function requirePriceAccess(req, res, next) {
     const token = header.startsWith("Bearer ") ? header.slice(7) : "";
     const claims = verifyAccessToken(token);
     if (!claims) return res.status(401).json({ error: "Price Tracker access token missing or expired. Re-register your STATURE API key." });
-    if (isBanned(claims.playerId, claims.orgId)) {
-      return res.status(403).json({ error: "Your player or organisation is not permitted to use The Flock's Price Tracker." });
+    if (isPlayerBanned(claims.playerId)) {
+      return res.status(403).json({ code: "PLAYER_BANNED", error: PLAYER_BANNED_MESSAGE });
+    }
+    if (isOrgBanned(claims.orgId)) {
+      return res.status(403).json({ code: "ORG_BANNED", error: ORG_BANNED_MESSAGE });
     }
     req.priceUser = claims;
     next();
@@ -124,8 +133,11 @@ app.post("/api/access/verify", async (req, res) => {
     if (orgId === undefined || orgId === null || String(orgId).trim() === "") {
       return res.status(403).json({ error: "Could not verify your organisation. Ensure your key has org:basic permission." });
     }
-    if (isBanned(playerId, orgId)) {
-      return res.status(403).json({ error: `Access denied: player ${playerId} or organisation ${orgId} is blocked from The Flock's Price Tracker.` });
+    if (isPlayerBanned(playerId)) {
+      return res.status(403).json({ code: "PLAYER_BANNED", error: PLAYER_BANNED_MESSAGE });
+    }
+    if (isOrgBanned(orgId)) {
+      return res.status(403).json({ code: "ORG_BANNED", error: ORG_BANNED_MESSAGE });
     }
     const now = Math.floor(Date.now() / 1000);
     const token = signAccessToken({
