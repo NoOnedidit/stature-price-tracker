@@ -432,13 +432,11 @@ app.post("/api/travel-sales", requirePriceAccess, async (req, res) => {
   }
 });
 
-// Return the player's realised profit for the last three calendar days in Sweden.
+// Return the player's realised profit for the last three UTC calendar days.
 app.get("/api/travel-profit", requirePriceAccess, async (req, res) => {
   try {
-    const timeZone = "Europe/Stockholm";
-    const dateKey = date => new Intl.DateTimeFormat("en-CA", {
-      timeZone, year: "numeric", month: "2-digit", day: "2-digit"
-    }).format(date);
+    const timeZone = "UTC";
+    const dateKey = date => new Date(date).toISOString().slice(0, 10);
     const today = dateKey(new Date());
     const keys = [0, 1, 2].map(offset => {
       const d = new Date(`${today}T12:00:00Z`);
