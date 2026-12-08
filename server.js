@@ -1,4 +1,3 @@
-
 const express = require("express");
 const cors = require("cors");
 const { MongoClient } = require("mongodb");
@@ -11,6 +10,7 @@ app.use(express.json({ limit: "100kb" }));
 
 let db;
 let observations;
+let playerStatuses;
 
 const rateLimits = new Map();
 
@@ -33,88 +33,56 @@ function rateLimit(req, res, next) {
 app.use("/api", rateLimit);
 
 app.get("/", (req, res) => {
-  res.json({
-    service: "STATURE Price Tracker",
-    status: "online"
-  });
+  res.json({ service: "STATURE Price Tracker", status: "online" });
 });
 
 app.get("/health", (req, res) => {
   res.json({ ok: true });
 });
 
-// Calculate the median of an array of numbers.
 function median(values) {
   if (!values.length) return null;
-
   const sorted = [...values].sort((a, b) => a - b);
   const middle = Math.floor(sorted.length / 2);
-
-  if (sorted.length % 2) {
-    return sorted[middle];
-  }
-
-  return (sorted[middle - 1] + sorted[middle]) / 2;
+  return sorted.length % 2
+    ? sorted[middle]
+    : (sorted[middle - 1] + sorted[middle]) / 2;
 }
 
-// Exclude prices more than 50% above or below the median.
 function filterReliablePrices(rows, field) {
   const valid = rows.filter(row =>
     Number.isFinite(row[field]) && row[field] >= 0
   );
-
   if (!valid.length) return [];
-
   const middle = median(valid.map(row => row[field]));
-
-  if (middle === null || middle === 0) {
-    return valid;
-  }
-
+  if (middle === null || middle === 0) return valid;
   const minimum = middle * 0.5;
   const maximum = middle * 1.5;
-
   return valid.filter(row =>
     row[field] >= minimum && row[field] <= maximum
   );
 }
 
-// Get the lowest and highest reliable historical prices.
 function getFieldExtremes(rows, field) {
   const reliable = filterReliablePrices(rows, field);
-
-  if (!reliable.length) {
-    return {
-      low: null,
-      high: null
-    };
-  }
+  if (!reliable.length) return { low: null, high: null };
 
   const sorted = [...reliable].sort((a, b) =>
     a[field] - b[field] ||
     new Date(a.observedAt) - new Date(b.observedAt)
   );
-
   const lowest = sorted[0];
-
   const highest = [...reliable].sort((a, b) =>
     b[field] - a[field] ||
     new Date(a.observedAt) - new Date(b.observedAt)
   )[0];
 
   return {
-    low: {
-      price: lowest[field],
-      observedAt: lowest.observedAt
-    },
-    high: {
-      price: highest[field],
-      observedAt: highest.observedAt
-    }
+    low: { price: lowest[field], observedAt: lowest.observedAt },
+    high: { price: highest[field], observedAt: highest.observedAt }
   };
 }
 
-// Build historical extremes, merging duplicate item IDs.
 async function getPriceExtremes(match = {}) {
   const pipeline = [
     { $match: match },
@@ -125,9 +93,7 @@ async function getPriceExtremes(match = {}) {
           itemNameKey: {
             $toLower: {
               $trim: {
-                input: {
-                  $ifNull: ["$itemName", "$item"]
-                }
+                input: { $ifNull: ["$itemName", "$item"] }
               }
             }
           },
@@ -149,13 +115,11 @@ async function getPriceExtremes(match = {}) {
   ];
 
   const groups = await observations.aggregate(pipeline).toArray();
-
   const history = [];
 
   for (const group of groups) {
     const buy = getFieldExtremes(group.rows, "buyPrice");
     const sell = getFieldExtremes(group.rows, "sellPrice");
-
     history.push({
       destination: group._id.destination,
       destinationName: group.destinationName,
@@ -169,7 +133,6 @@ async function getPriceExtremes(match = {}) {
       sellHigh: sell.high
     });
   }
-
   return history;
 }
 
@@ -177,17 +140,11 @@ async function getPriceExtremes(match = {}) {
 app.post("/api/observations", async (req, res) => {
   try {
     const incoming = req.body.observations;
-
-    if (!Array.isArray(incoming) ||
-        incoming.length === 0 ||
-        incoming.length > 100) {
-      return res.status(400).json({
-        error: "Send between 1 and 100 observations"
-      });
+    if (!Array.isArray(incoming) || incoming.length === 0 || incoming.length > 100) {
+      return res.status(400).json({ error: "Send between 1 and 100 observations" });
     }
 
     const now = new Date();
-
     const valid = incoming.filter(item =>
       item &&
       typeof item.destination === "string" &&
@@ -196,28 +153,18 @@ app.post("/api/observations", async (req, res) => {
       item.destination.length <= 80 &&
       item.item.length <= 100 &&
       ["market", "speciality_shop"].includes(item.category) &&
-      (item.buyPrice === null ||
-        (Number.isFinite(item.buyPrice) && item.buyPrice >= 0)) &&
-      (item.sellPrice === null ||
-        (Number.isFinite(item.sellPrice) && item.sellPrice >= 0)) &&
+      (item.buyPrice === null || (Number.isFinite(item.buyPrice) && item.buyPrice >= 0)) &&
+      (item.sellPrice === null || (Number.isFinite(item.sellPrice) && item.sellPrice >= 0)) &&
       (item.buyPrice !== null || item.sellPrice !== null)
     );
 
-    if (!valid.length) {
-      return res.status(400).json({
-        error: "No valid observations"
-      });
-    }
+    if (!valid.length) return res.status(400).json({ error: "No valid observations" });
 
     const documents = valid.map(item => ({
       destination: item.destination,
-      destinationName: String(
-        item.destinationName || item.destination
-      ).slice(0, 100),
+      destinationName: String(item.destinationName || item.destination).slice(0, 100),
       item: item.item,
-      itemName: String(
-        item.itemName || item.item
-      ).slice(0, 100),
+      itemName: String(item.itemName || item.item).slice(0, 100),
       category: item.category,
       buyPrice: item.buyPrice ?? null,
       sellPrice: item.sellPrice ?? null,
@@ -225,16 +172,10 @@ app.post("/api/observations", async (req, res) => {
     }));
 
     await observations.insertMany(documents);
-
-    res.json({
-      ok: true,
-      saved: documents.length
-    });
+    res.json({ ok: true, saved: documents.length });
   } catch (error) {
     console.error(error);
-    res.status(500).json({
-      error: "Could not save observations"
-    });
+    res.status(500).json({ error: "Could not save observations" });
   }
 });
 
@@ -242,7 +183,6 @@ app.post("/api/observations", async (req, res) => {
 app.get("/api/prices", async (req, res) => {
   try {
     const match = {};
-
     if (req.query.destination) {
       match.destination = String(req.query.destination).slice(0, 80);
     }
@@ -252,11 +192,7 @@ app.get("/api/prices", async (req, res) => {
       { $sort: { observedAt: -1 } },
       {
         $group: {
-          _id: {
-            destination: "$destination",
-            item: "$item",
-            category: "$category"
-          },
+          _id: { destination: "$destination", item: "$item", category: "$category" },
           observation: { $first: "$$ROOT" }
         }
       },
@@ -265,16 +201,10 @@ app.get("/api/prices", async (req, res) => {
       { $limit: 1000 }
     ]).toArray();
 
-    res.json({
-      ok: true,
-      count: prices.length,
-      prices
-    });
+    res.json({ ok: true, count: prices.length, prices });
   } catch (error) {
     console.error(error);
-    res.status(500).json({
-      error: "Could not retrieve prices"
-    });
+    res.status(500).json({ error: "Could not retrieve prices" });
   }
 });
 
@@ -282,36 +212,25 @@ app.get("/api/prices", async (req, res) => {
 app.get("/api/history", async (req, res) => {
   try {
     const match = {};
-
     if (req.query.item) {
       const term = String(req.query.item).slice(0, 80).trim();
-
       if (term) {
         const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-
         match.$or = [
           { itemName: { $regex: escaped, $options: "i" } },
           { item: { $regex: escaped, $options: "i" } }
         ];
       }
     }
-
     if (req.query.destination) {
       match.destination = String(req.query.destination).slice(0, 80);
     }
 
     const history = await getPriceExtremes(match);
-
-    res.json({
-      ok: true,
-      count: history.length,
-      history
-    });
+    res.json({ ok: true, count: history.length, history });
   } catch (error) {
     console.error(error);
-    res.status(500).json({
-      error: "Could not retrieve price history"
-    });
+    res.status(500).json({ error: "Could not retrieve price history" });
   }
 });
 
@@ -319,32 +238,136 @@ app.get("/api/history", async (req, res) => {
 app.get("/api/extremes", async (req, res) => {
   try {
     const history = await getPriceExtremes();
-
-    res.json({
-      ok: true,
-      count: history.length,
-      history
-    });
+    res.json({ ok: true, count: history.length, history });
   } catch (error) {
     console.error(error);
-    res.status(500).json({
-      error: "Could not retrieve historical extremes"
-    });
+    res.status(500).json({ error: "Could not retrieve historical extremes" });
+  }
+});
+
+// Receive one participating player's travel status. API keys must never be sent here.
+// A null travel value removes the player's previous active travel report.
+app.post("/api/player-status", async (req, res) => {
+  try {
+    const playerId = String(req.body?.playerId ?? "").trim();
+    const travel = req.body?.travel;
+
+    if (!playerId || playerId.length > 80) {
+      return res.status(400).json({ error: "A valid playerId is required" });
+    }
+
+    if (travel === null || travel === undefined) {
+      await playerStatuses.deleteOne({ playerId });
+      return res.json({ ok: true, travelling: false, removed: true });
+    }
+
+    if (!travel || typeof travel !== "object" || Array.isArray(travel)) {
+      return res.status(400).json({ error: "travel must be an object or null" });
+    }
+
+    const city = String(travel.city ?? "").trim().toLowerCase();
+    const state = String(travel.state ?? "").trim().toLowerCase();
+    const departed = Number(travel.departed);
+    const arrives = Number(travel.arrives);
+    const nowSeconds = Math.floor(Date.now() / 1000);
+
+    if (!/^[a-z0-9_-]{1,80}$/.test(city) || state !== "outbound" ||
+        !Number.isInteger(departed) || !Number.isInteger(arrives) ||
+        arrives <= departed) {
+      return res.status(400).json({ error: "Invalid outbound travel data" });
+    }
+
+    // Do not count journeys that have already arrived or have not yet departed.
+    if (arrives <= nowSeconds || departed > nowSeconds + 300) {
+      await playerStatuses.deleteOne({ playerId });
+      return res.json({ ok: true, travelling: false, removed: true });
+    }
+
+    const updatedAt = new Date();
+    await playerStatuses.updateOne(
+      { playerId },
+      {
+        $set: {
+          playerId,
+          city,
+          state,
+          departed,
+          arrives,
+          updatedAt
+        }
+      },
+      { upsert: true }
+    );
+
+    res.json({ ok: true, travelling: true, city, updatedAt });
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ error: "Could not save player status" });
+  }
+});
+
+// Return destination counts only; individual player IDs are not exposed.
+app.get("/api/player-status", async (req, res) => {
+  try {
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    const staleBefore = new Date(Date.now() - 3 * 60 * 1000);
+
+    const destinations = await playerStatuses.aggregate([
+      {
+        $match: {
+          state: "outbound",
+          arrives: { $gt: nowSeconds },
+          departed: { $lte: nowSeconds },
+          updatedAt: { $gte: staleBefore }
+        }
+      },
+      {
+        $group: {
+          _id: "$city",
+          travelling: { $sum: 1 }
+        }
+      },
+      { $sort: { _id: 1 } }
+    ]).toArray();
+
+    const counts = destinations.map(item => ({
+      destination: item._id,
+      travelling: item.travelling
+    }));
+    const total = counts.reduce((sum, item) => sum + item.travelling, 0);
+
+    res.json({ ok: true, total, count: counts.length, destinations, counts, asOf: new Date() });
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ error: "Could not retrieve player counts" });
+  }
+});
+
+// Let a player withdraw their report. This does not revoke their local API key.
+app.delete("/api/player-status", async (req, res) => {
+  try {
+    const playerId = String(req.query.playerId ?? "").trim();
+    if (!playerId || playerId.length > 80) {
+      return res.status(400).json({ error: "A valid playerId query parameter is required" });
+    }
+    const result = await playerStatuses.deleteOne({ playerId });
+    res.json({ ok: true, removed: result.deletedCount > 0 });
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ error: "Could not remove player status" });
   }
 });
 
 async function start() {
   const uri = process.env.MONGODB_URI;
-
-  if (!uri) {
-    throw new Error("MONGODB_URI environment variable is missing");
-  }
+  if (!uri) throw new Error("MONGODB_URI environment variable is missing");
 
   const client = new MongoClient(uri);
   await client.connect();
 
   db = client.db(process.env.DB_NAME || "stature");
   observations = db.collection("price_observations");
+  playerStatuses = db.collection("player_statuses");
 
   await observations.createIndex({
     destination: 1,
@@ -352,11 +375,14 @@ async function start() {
     category: 1,
     observedAt: -1
   });
+  await observations.createIndex({ itemName: 1, observedAt: -1 });
 
-  await observations.createIndex({
-    itemName: 1,
-    observedAt: -1
-  });
+  await playerStatuses.createIndex({ playerId: 1 }, { unique: true });
+  await playerStatuses.createIndex({ city: 1, arrives: 1 });
+  await playerStatuses.createIndex(
+    { updatedAt: 1 },
+    { expireAfterSeconds: 180 }
+  );
 
   app.listen(PORT, "0.0.0.0", () => {
     console.log(`STATURE tracker API running on port ${PORT}`);
