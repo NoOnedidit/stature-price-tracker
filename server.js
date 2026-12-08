@@ -387,32 +387,23 @@ async function sendHospitalDiscordAlert(playerId, until) {
   const webhookUrl = process.env.DISCORD_WEBHOOK_URL;
   if (!webhookUrl) return { sent: false, reason: "webhook_not_configured" };
 
-  const detectedAt = Math.floor(Date.now() / 1000);
-  const embed = {
-    title: "🏥 Flock member hospitalised",
-    description: `[Player #${playerId}](${hospitalProfileUrl(playerId)}) has entered hospital.`,
-    color: 0xD94B4B,
-    fields: [
-      {
-        name: "Estimated release",
-        value: `<t:${until}:F> · <t:${until}:R>`,
-        inline: false
-      },
-      {
-        name: "Detected",
-        value: `<t:${detectedAt}:F>`,
-        inline: false
-      }
-    ],
-    footer: { text: "Flock Hospital Watch" }
-  };
+  const roleId = String(process.env.DISCORD_ROLE_ID || "").trim();
+  const validRoleId = /^\d{17,20}$/.test(roleId);
+  const message = [
+    validRoleId ? `<@&${roleId}>` : null,
+    "🚨 WeeWoo WeeWoo!",
+    "[Someone's in the hospital](https://playstature.com/hospital.php)",
+    `Estimated release: <t:${until}:R>`
+  ].filter(Boolean).join("\n");
 
   const response = await fetch(webhookUrl, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
-      embeds: [embed],
-      allowed_mentions: { parse: [] }
+      content: message,
+      allowed_mentions: validRoleId
+        ? { parse: [], roles: [roleId] }
+        : { parse: [] }
     })
   });
 
