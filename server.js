@@ -1,6 +1,7 @@
 const express = require("express");
 const cors = require("cors");
 const { MongoClient } = require("mongodb");
+const crypto = require("crypto");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -32,6 +33,114 @@ function rateLimit(req, res, next) {
 }
 
 app.use("/api", rateLimit);
+
+
+const STATURE_API = "https://playstature.com/api/v1/";
+const ACCESS_TOKEN_TTL_SECONDS = 15 * 60;
+
+function parseIdSet(value) {
+  return new Set(String(value || "").split(",").map(v => v.trim()).filter(Boolean));
+}
+
+function isBanned(playerId, orgId) {
+  const bannedPlayers = parseIdSet(process.env.BAN_PLAYER_IDS);
+  const bannedOrgs = parseIdSet(process.env.BAN_ORG_IDS === undefined ? "23" : process.env.BAN_ORG_IDS);
+  return bannedPlayers.has(String(playerId)) || bannedOrgs.has(String(orgId));
+}
+
+function tokenSecret() {
+  const secret = process.env.ACCESS_TOKEN_SECRET;
+  if (!secret || secret.length < 32) throw new Error("ACCESS_TOKEN_SECRET must be set to a random secret of at least 32 characters");
+  return secret;
+}
+
+function signAccessToken(payload) {
+  const body = Buffer.from(JSON.stringify(payload)).toString("base64url");
+  const signature = crypto.createHmac("sha256", tokenSecret()).update(body).digest("base64url");
+  return `${body}.${signature}`;
+}
+
+function verifyAccessToken(token) {
+  if (typeof token !== "string") return null;
+  const parts = token.split(".");
+  if (parts.length !== 2) return null;
+  const expected = crypto.createHmac("sha256", tokenSecret()).update(parts[0]).digest();
+  let supplied;
+  try { supplied = Buffer.from(parts[1], "base64url"); } catch { return null; }
+  if (supplied.length !== expected.length || !crypto.timingSafeEqual(supplied, expected)) return null;
+  let payload;
+  try { payload = JSON.parse(Buffer.from(parts[0], "base64url").toString("utf8")); } catch { return null; }
+  if (!payload.exp || payload.exp <= Math.floor(Date.now() / 1000)) return null;
+  return payload;
+}
+
+async function statureGet(route, selections, apiKey) {
+  const url = `${STATURE_API}?route=${encodeURIComponent(route)}&selections=${encodeURIComponent(selections)}`;
+  const response = await fetch(url, {
+    method: "GET",
+    headers: { Authorization: `Bearer ${apiKey}`, Accept: "application/json" }
+  });
+  const result = await response.json().catch(() => null);
+  if (!response.ok || !result || result.ok === false) {
+    throw new Error(result?.message || result?.error || `STATURE API returned HTTP ${response.status}`);
+  }
+  return result;
+}
+
+// A Price Tracker token is short-lived and scoped to the verified player/org.
+async function requirePriceAccess(req, res, next) {
+  try {
+    const header = String(req.headers.authorization || "");
+    const token = header.startsWith("Bearer ") ? header.slice(7) : "";
+    const claims = verifyAccessToken(token);
+    if (!claims) return res.status(401).json({ error: "Price Tracker access token missing or expired. Re-register your STATURE API key." });
+    if (isBanned(claims.playerId, claims.orgId)) {
+      return res.status(403).json({ error: "Your player or organisation is not permitted to use The Flock's Price Tracker." });
+    }
+    req.priceUser = claims;
+    next();
+  } catch (error) {
+    console.error("Price access check failed:", error.message);
+    res.status(500).json({ error: "Could not verify Price Tracker access" });
+  }
+}
+
+// Verify the user's key with STATURE. The raw key is never written to MongoDB or logs.
+app.post("/api/access/verify", async (req, res) => {
+  try {
+    const apiKey = String(req.body?.apiKey || "").trim();
+    if (apiKey.length < 8 || apiKey.length > 500) {
+      return res.status(400).json({ error: "A valid STATURE API key is required" });
+    }
+    const [keyInfo, orgInfo] = await Promise.all([
+      statureGet("key", "info", apiKey),
+      statureGet("org", "basic", apiKey)
+    ]);
+    const playerId = keyInfo?.data?.info?.owner;
+    const orgId = orgInfo?.data?.basic?.id;
+    if (playerId === undefined || playerId === null || String(playerId).trim() === "") {
+      return res.status(403).json({ error: "Could not identify the player who owns this API key" });
+    }
+    if (orgId === undefined || orgId === null || String(orgId).trim() === "") {
+      return res.status(403).json({ error: "Could not verify your organisation. Ensure your key has org:basic permission." });
+    }
+    if (isBanned(playerId, orgId)) {
+      return res.status(403).json({ error: `Access denied: player ${playerId} or organisation ${orgId} is blocked from The Flock's Price Tracker.` });
+    }
+    const now = Math.floor(Date.now() / 1000);
+    const token = signAccessToken({
+      playerId: String(playerId),
+      orgId: String(orgId),
+      iat: now,
+      exp: now + ACCESS_TOKEN_TTL_SECONDS,
+      scope: "price-tracker"
+    });
+    res.json({ ok: true, token, playerId: String(playerId), orgId: String(orgId), expiresAt: now + ACCESS_TOKEN_TTL_SECONDS });
+  } catch (error) {
+    console.error("STATURE access verification failed:", error.message);
+    res.status(502).json({ error: `STATURE verification failed: ${error.message}` });
+  }
+});
 
 app.get("/", (req, res) => {
   res.json({ service: "STATURE Price Tracker", status: "online" });
@@ -138,7 +247,7 @@ async function getPriceExtremes(match = {}) {
 }
 
 // Save price observations.
-app.post("/api/observations", async (req, res) => {
+app.post("/api/observations", requirePriceAccess, async (req, res) => {
   try {
     const incoming = req.body.observations;
     if (!Array.isArray(incoming) || incoming.length === 0 || incoming.length > 100) {
@@ -181,7 +290,7 @@ app.post("/api/observations", async (req, res) => {
 });
 
 // Retrieve latest prices.
-app.get("/api/prices", async (req, res) => {
+app.get("/api/prices", requirePriceAccess, async (req, res) => {
   try {
     const match = {};
     if (req.query.destination) {
@@ -210,7 +319,7 @@ app.get("/api/prices", async (req, res) => {
 });
 
 // Historical extremes for a searched item.
-app.get("/api/history", async (req, res) => {
+app.get("/api/history", requirePriceAccess, async (req, res) => {
   try {
     const match = {};
     if (req.query.item) {
@@ -236,7 +345,7 @@ app.get("/api/history", async (req, res) => {
 });
 
 // All historical extremes in one request.
-app.get("/api/extremes", async (req, res) => {
+app.get("/api/extremes", requirePriceAccess, async (req, res) => {
   try {
     const history = await getPriceExtremes();
     res.json({ ok: true, count: history.length, history });
@@ -552,6 +661,7 @@ app.get("/api/hospital-status", async (req, res) => {
 });
 
 async function start() {
+  tokenSecret();
   const uri = process.env.MONGODB_URI;
   if (!uri) throw new Error("MONGODB_URI environment variable is missing");
 
