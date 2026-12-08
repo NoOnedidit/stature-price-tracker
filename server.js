@@ -13,6 +13,7 @@ let db;
 let observations;
 let playerStatuses;
 let hospitalStatuses;
+let travelSales;
 
 const rateLimits = new Map();
 
@@ -88,7 +89,19 @@ async function statureGet(route, selections, apiKey) {
   });
   const result = await response.json().catch(() => null);
   if (!response.ok || !result || result.ok === false) {
-    throw new Error(result?.message || result?.error || `STATURE API returned HTTP ${response.status}`);
+    const apiError = result?.error;
+    const code = typeof apiError === "object" ? apiError?.code : null;
+    const message = typeof apiError === "object"
+      ? apiError?.message
+      : (apiError || result?.message || `STATURE API returned HTTP ${response.status}`);
+    const error = new Error(message || "STATURE API request failed");
+    error.statureCode = code || null;
+    error.httpStatus = response.status;
+    error.retryAfter = response.headers.get("retry-after");
+    if (response.status === 429 || code === "rate_limit_exceeded") {
+      error.statureCode = "rate_limit_exceeded";
+    }
+    throw error;
   }
   return result;
 }
@@ -121,10 +134,10 @@ app.post("/api/access/verify", async (req, res) => {
     if (apiKey.length < 8 || apiKey.length > 500) {
       return res.status(400).json({ error: "A valid STATURE API key is required" });
     }
-    const [keyInfo, orgInfo] = await Promise.all([
-      statureGet("key", "info", apiKey),
-      statureGet("org", "basic", apiKey)
-    ]);
+    // Make requests sequentially: this avoids an unnecessary burst against a
+    // player's STATURE API allowance during registration.
+    const keyInfo = await statureGet("key", "info", apiKey);
+    const orgInfo = await statureGet("org", "basic", apiKey);
     const playerId = keyInfo?.data?.info?.owner;
     const orgId = orgInfo?.data?.basic?.id;
     if (playerId === undefined || playerId === null || String(playerId).trim() === "") {
@@ -149,8 +162,21 @@ app.post("/api/access/verify", async (req, res) => {
     });
     res.json({ ok: true, token, playerId: String(playerId), orgId: String(orgId), expiresAt: now + ACCESS_TOKEN_TTL_SECONDS });
   } catch (error) {
+    if (error.statureCode === "rate_limit_exceeded" || error.httpStatus === 429) {
+      const retryAfter = Math.max(30, Number(error.retryAfter) || 60);
+      res.set("Retry-After", String(retryAfter));
+      return res.status(429).json({
+        ok: false,
+        code: "STATURE_RATE_LIMIT",
+        error: `STATURE API request limit reached. Please wait ${retryAfter} seconds, then retry verification. This is temporary and is not a ban.`
+      });
+    }
     console.error("STATURE access verification failed:", error.message);
-    res.status(502).json({ error: `STATURE verification failed: ${error.message}` });
+    res.status(502).json({
+      ok: false,
+      code: "STATURE_VERIFICATION_FAILED",
+      error: `STATURE verification failed: ${error.message}`
+    });
   }
 });
 
@@ -364,6 +390,79 @@ app.get("/api/extremes", requirePriceAccess, async (req, res) => {
   } catch (error) {
     console.error(error);
     res.status(500).json({ error: "Could not retrieve historical extremes" });
+  }
+});
+
+// Store actual completed travel sales. The unique sourceKey prevents repeated page scans
+// from recording the same visible transaction more than once.
+app.post("/api/travel-sales", requirePriceAccess, async (req, res) => {
+  try {
+    const incoming = req.body?.sales;
+    if (!Array.isArray(incoming) || incoming.length < 1 || incoming.length > 100) {
+      return res.status(400).json({ error: "Send between 1 and 100 completed sales" });
+    }
+    const playerId = String(req.priceUser.playerId);
+    let saved = 0;
+    for (const sale of incoming) {
+      const sourceKey = String(sale?.sourceKey || "").trim();
+      const itemName = String(sale?.itemName || "").trim();
+      const destination = String(sale?.destination || "").trim();
+      const quantity = Number(sale?.quantity);
+      const proceeds = Number(sale?.proceeds);
+      const profit = Number(sale?.profit);
+      const soldAt = new Date(sale?.soldAt);
+      if (!/^[a-f0-9]{8,64}$/i.test(sourceKey) || !itemName || itemName.length > 100 ||
+          !destination || destination.length > 80 || !Number.isInteger(quantity) || quantity < 1 || quantity > 100000 ||
+          !Number.isFinite(proceeds) || proceeds < 0 || !Number.isFinite(profit) ||
+          Number.isNaN(soldAt.getTime()) || soldAt.getTime() > Date.now() + 5 * 60000 ||
+          soldAt.getTime() < Date.now() - 10 * 86400000) continue;
+      const result = await travelSales.updateOne(
+        { playerId, sourceKey },
+        { $setOnInsert: { playerId, sourceKey, itemName, destination, quantity,
+          proceeds: Math.round(proceeds), profit: Math.round(profit), soldAt,
+          createdAt: new Date() } },
+        { upsert: true }
+      );
+      if (result.upsertedCount) saved++;
+    }
+    res.json({ ok: true, received: incoming.length, saved });
+  } catch (error) {
+    console.error("Travel sale save failed:", error);
+    res.status(500).json({ error: "Could not save completed travel sales" });
+  }
+});
+
+// Return the player's realised profit for the last three calendar days in Sweden.
+app.get("/api/travel-profit", requirePriceAccess, async (req, res) => {
+  try {
+    const timeZone = "Europe/Stockholm";
+    const dateKey = date => new Intl.DateTimeFormat("en-CA", {
+      timeZone, year: "numeric", month: "2-digit", day: "2-digit"
+    }).format(date);
+    const today = dateKey(new Date());
+    const keys = [0, 1, 2].map(offset => {
+      const d = new Date(`${today}T12:00:00Z`);
+      d.setUTCDate(d.getUTCDate() - offset);
+      return dateKey(d);
+    });
+    const since = new Date(Date.now() - 4 * 86400000);
+    const rows = await travelSales.find({
+      playerId: String(req.priceUser.playerId), soldAt: { $gte: since }
+    }).toArray();
+    const days = keys.map(key => {
+      const matches = rows.filter(row => dateKey(new Date(row.soldAt)) === key);
+      return {
+        date: key,
+        profit: matches.reduce((sum, row) => sum + Number(row.profit || 0), 0),
+        sales: matches.length,
+        proceeds: matches.reduce((sum, row) => sum + Number(row.proceeds || 0), 0)
+      };
+    });
+    res.json({ ok: true, timeZone, days, totalProfit: days.reduce((sum, day) => sum + day.profit, 0),
+      totalSales: days.reduce((sum, day) => sum + day.sales, 0), asOf: new Date() });
+  } catch (error) {
+    console.error("Travel profit retrieval failed:", error);
+    res.status(500).json({ error: "Could not retrieve travel profit" });
   }
 });
 
@@ -684,6 +783,7 @@ async function start() {
   observations = db.collection("price_observations");
   playerStatuses = db.collection("player_statuses");
   hospitalStatuses = db.collection("hospital_statuses");
+  travelSales = db.collection("travel_sales");
 
   await observations.createIndex({
     destination: 1,
@@ -695,6 +795,8 @@ async function start() {
 
   await playerStatuses.createIndex({ playerId: 1 }, { unique: true });
   await hospitalStatuses.createIndex({ playerId: 1 }, { unique: true });
+  await travelSales.createIndex({ playerId: 1, sourceKey: 1 }, { unique: true });
+  await travelSales.createIndex({ playerId: 1, soldAt: -1 });
   await hospitalStatuses.createIndex({ state: 1, until: 1, updatedAt: -1 });
   await playerStatuses.createIndex({ city: 1, arrives: 1 });
   await playerStatuses.createIndex(
