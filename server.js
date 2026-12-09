@@ -393,52 +393,72 @@ app.get("/api/extremes", requirePriceAccess, async (req, res) => {
   }
 });
 
-// Store actual completed travel sales. The unique sourceKey prevents repeated page scans
-// from recording the same visible transaction more than once.
+// Store travel_sell money transactions. Every API sale is saved immediately as
+// pending; a later Trade Log match enriches the same sourceKey with item/profit data.
 app.post("/api/travel-sales", requirePriceAccess, async (req, res) => {
   try {
     const incoming = req.body?.sales;
     if (!Array.isArray(incoming) || incoming.length < 1 || incoming.length > 100) {
-      return res.status(400).json({ error: "Send between 1 and 100 completed sales" });
+      return res.status(400).json({ error: "Send between 1 and 100 travel sales" });
     }
     const playerId = String(req.priceUser.playerId);
     let saved = 0;
+    let enriched = 0;
+
     for (const sale of incoming) {
       const sourceKey = String(sale?.sourceKey || "").trim();
+      const transactionTime = Number(sale?.transactionTime);
+      const proceeds = Number(sale?.proceeds);
+      const soldAt = new Date(transactionTime * 1000);
+      if (!/^[a-f0-9]{8,64}$/i.test(sourceKey) ||
+          !Number.isInteger(transactionTime) || !Number.isFinite(proceeds) || proceeds <= 0 ||
+          Number.isNaN(soldAt.getTime()) || soldAt.getTime() > Date.now() + 5 * 60000 ||
+          soldAt.getTime() < Date.now() - 10 * 86400000) continue;
+
       const itemName = String(sale?.itemName || "").trim();
       const destination = String(sale?.destination || "").trim();
       const quantity = Number(sale?.quantity);
-      const proceeds = Number(sale?.proceeds);
       const profit = Number(sale?.profit);
-      const transactionTime = Number(sale?.transactionTime);
-      const soldAt = new Date(transactionTime * 1000);
-      if (!/^[a-f0-9]{8,64}$/i.test(sourceKey) || !itemName || itemName.length > 100 ||
-          !destination || destination.length > 80 || !Number.isInteger(quantity) || quantity < 1 || quantity > 100000 ||
-          !Number.isFinite(proceeds) || proceeds <= 0 || !Number.isFinite(profit) ||
-          !Number.isInteger(transactionTime) || Number.isNaN(soldAt.getTime()) ||
-          soldAt.getTime() > Date.now() + 5 * 60000 ||
-          soldAt.getTime() < Date.now() - 10 * 86400000) continue;
+      const matched = Boolean(itemName && destination && Number.isInteger(quantity) &&
+        quantity >= 1 && quantity <= 100000 && Number.isFinite(profit));
 
-      const result = await travelSales.updateOne(
+      const pendingDocument = {
+        playerId, sourceKey, status: "pending", itemName: null, destination: null,
+        quantity: null, proceeds: Math.round(proceeds), profit: null, soldAt,
+        transactionTime, sourceVersion: 3, createdAt: new Date()
+      };
+      const inserted = await travelSales.updateOne(
         { playerId, sourceKey },
-        { $setOnInsert: { playerId, sourceKey, itemName, destination, quantity,
-          proceeds: Math.round(proceeds), profit: Math.round(profit), soldAt,
-          transactionTime, sourceVersion: 2, createdAt: new Date() } },
+        { $setOnInsert: pendingDocument },
         { upsert: true }
       );
-      if (result.upsertedCount) saved++;
+      if (inserted.upsertedCount) saved++;
+
+      // Enrichment is an update, never a second sale. A later unmatched poll
+      // cannot downgrade a previously matched sale back to pending.
+      if (matched) {
+        const update = await travelSales.updateOne(
+          { playerId, sourceKey },
+          { $set: {
+            status: "matched", itemName: itemName.slice(0, 100),
+            destination: destination.slice(0, 80), quantity,
+            proceeds: Math.round(proceeds), profit: Math.round(profit),
+            soldAt, transactionTime, sourceVersion: 3, matchedAt: new Date()
+          } }
+        );
+        if (update.modifiedCount) enriched++;
+      }
     }
-    res.json({ ok: true, received: incoming.length, saved });
+    res.json({ ok: true, received: incoming.length, saved, enriched });
   } catch (error) {
     console.error("Travel sale save failed:", error);
-    res.status(500).json({ error: "Could not save completed travel sales" });
+    res.status(500).json({ error: "Could not save travel sales" });
   }
 });
 
-// Return the player's realised profit for the last three UTC calendar days.
+// Return confirmed realised profit and unmatched sale proceeds separately.
 app.get("/api/travel-profit", requirePriceAccess, async (req, res) => {
   try {
-    const timeZone = "UTC";
     const dateKey = date => new Date(date).toISOString().slice(0, 10);
     const today = dateKey(new Date());
     const keys = [0, 1, 2].map(offset => {
@@ -448,35 +468,33 @@ app.get("/api/travel-profit", requirePriceAccess, async (req, res) => {
     });
     const since = new Date(Date.now() - 4 * 86400000);
     const rows = await travelSales.find({
-      playerId: String(req.priceUser.playerId), sourceVersion: 2, soldAt: { $gte: since }
-    }).sort({ createdAt: 1, soldAt: 1 }).toArray();
+      playerId: String(req.priceUser.playerId),
+      sourceVersion: { $in: [2, 3] },
+      soldAt: { $gte: since }
+    }).sort({ soldAt: 1 }).toArray();
 
-    // Only sourceVersion 2 records are included. These are keyed by the exact
-    // STATURE money API travel_sell transaction timestamp and wallet snapshot.
-    // Legacy relative-time records remain in MongoDB but are excluded.
     const days = keys.map(key => {
       const dayRows = rows.filter(row => dateKey(new Date(row.soldAt)) === key);
-      const unique = new Map();
-      for (const row of dayRows) {
-        const fingerprint = [
-          Number(row.quantity || 0),
-          String(row.itemName || "").trim().toLowerCase().replace(/\\s+/g, " "),
-          String(row.destination || "").trim().toLowerCase().replace(/\\s+/g, " "),
-          Number(row.proceeds || 0),
-          Number(row.profit || 0)
-        ].join("|");
-        if (!unique.has(fingerprint)) unique.set(fingerprint, row);
-      }
-      const matches = [...unique.values()];
+      const confirmed = dayRows.filter(row => row.sourceVersion === 2 || row.status === "matched");
+      const pending = dayRows.filter(row => row.status === "pending");
       return {
         date: key,
-        profit: matches.reduce((sum, row) => sum + Number(row.profit || 0), 0),
-        sales: matches.length,
-        proceeds: matches.reduce((sum, row) => sum + Number(row.proceeds || 0), 0)
+        profit: confirmed.reduce((sum, row) => sum + Number(row.profit || 0), 0),
+        sales: confirmed.length,
+        proceeds: confirmed.reduce((sum, row) => sum + Number(row.proceeds || 0), 0),
+        pendingSales: pending.length,
+        pendingProceeds: pending.reduce((sum, row) => sum + Number(row.proceeds || 0), 0)
       };
     });
-    res.json({ ok: true, timeZone, days, totalProfit: days.reduce((sum, day) => sum + day.profit, 0),
-      totalSales: days.reduce((sum, day) => sum + day.sales, 0), asOf: new Date() });
+    res.json({
+      ok: true, timeZone: "UTC", days,
+      totalProfit: days.reduce((sum, day) => sum + day.profit, 0),
+      totalSales: days.reduce((sum, day) => sum + day.sales, 0),
+      totalProceeds: days.reduce((sum, day) => sum + day.proceeds, 0),
+      pendingSales: days.reduce((sum, day) => sum + day.pendingSales, 0),
+      pendingProceeds: days.reduce((sum, day) => sum + day.pendingProceeds, 0),
+      asOf: new Date()
+    });
   } catch (error) {
     console.error("Travel profit retrieval failed:", error);
     res.status(500).json({ error: "Could not retrieve travel profit" });
