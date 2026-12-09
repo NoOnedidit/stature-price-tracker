@@ -1,7 +1,6 @@
 const express = require("express");
 const cors = require("cors");
 const { MongoClient } = require("mongodb");
-const crypto = require("crypto");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -13,7 +12,6 @@ let db;
 let observations;
 let playerStatuses;
 let hospitalStatuses;
-let travelSales;
 
 const rateLimits = new Map();
 
@@ -34,151 +32,6 @@ function rateLimit(req, res, next) {
 }
 
 app.use("/api", rateLimit);
-
-
-const STATURE_API = "https://playstature.com/api/v1/";
-const ACCESS_TOKEN_TTL_SECONDS = 15 * 60;
-
-function parseIdSet(value) {
-  return new Set(String(value || "").split(",").map(v => v.trim()).filter(Boolean));
-}
-
-function isPlayerBanned(playerId) {
-  return parseIdSet(process.env.BAN_PLAYER_IDS).has(String(playerId));
-}
-
-function isOrgBanned(orgId) {
-  const bannedOrgs = parseIdSet(process.env.BAN_ORG_IDS === undefined ? "23" : process.env.BAN_ORG_IDS);
-  return bannedOrgs.has(String(orgId));
-}
-
-const ORG_BANNED_MESSAGE = "This organisation is banned from the price tracker, please reach out to your leader to find out more.";
-const PLAYER_BANNED_MESSAGE = "You are currently banned from accessing the script, please talk to Lamb [95] for more information.";
-
-function tokenSecret() {
-  const secret = process.env.ACCESS_TOKEN_SECRET;
-  if (!secret || secret.length < 32) throw new Error("ACCESS_TOKEN_SECRET must be set to a random secret of at least 32 characters");
-  return secret;
-}
-
-function signAccessToken(payload) {
-  const body = Buffer.from(JSON.stringify(payload)).toString("base64url");
-  const signature = crypto.createHmac("sha256", tokenSecret()).update(body).digest("base64url");
-  return `${body}.${signature}`;
-}
-
-function verifyAccessToken(token) {
-  if (typeof token !== "string") return null;
-  const parts = token.split(".");
-  if (parts.length !== 2) return null;
-  const expected = crypto.createHmac("sha256", tokenSecret()).update(parts[0]).digest();
-  let supplied;
-  try { supplied = Buffer.from(parts[1], "base64url"); } catch { return null; }
-  if (supplied.length !== expected.length || !crypto.timingSafeEqual(supplied, expected)) return null;
-  let payload;
-  try { payload = JSON.parse(Buffer.from(parts[0], "base64url").toString("utf8")); } catch { return null; }
-  if (!payload.exp || payload.exp <= Math.floor(Date.now() / 1000)) return null;
-  return payload;
-}
-
-async function statureGet(route, selections, apiKey) {
-  const url = `${STATURE_API}?route=${encodeURIComponent(route)}&selections=${encodeURIComponent(selections)}`;
-  const response = await fetch(url, {
-    method: "GET",
-    headers: { Authorization: `Bearer ${apiKey}`, Accept: "application/json" }
-  });
-  const result = await response.json().catch(() => null);
-  if (!response.ok || !result || result.ok === false) {
-    const apiError = result?.error;
-    const code = typeof apiError === "object" ? apiError?.code : null;
-    const message = typeof apiError === "object"
-      ? apiError?.message
-      : (apiError || result?.message || `STATURE API returned HTTP ${response.status}`);
-    const error = new Error(message || "STATURE API request failed");
-    error.statureCode = code || null;
-    error.httpStatus = response.status;
-    error.retryAfter = response.headers.get("retry-after");
-    if (response.status === 429 || code === "rate_limit_exceeded") {
-      error.statureCode = "rate_limit_exceeded";
-    }
-    throw error;
-  }
-  return result;
-}
-
-// A Price Tracker token is short-lived and scoped to the verified player/org.
-async function requirePriceAccess(req, res, next) {
-  try {
-    const header = String(req.headers.authorization || "");
-    const token = header.startsWith("Bearer ") ? header.slice(7) : "";
-    const claims = verifyAccessToken(token);
-    if (!claims) return res.status(401).json({ error: "Price Tracker access token missing or expired. Re-register your STATURE API key." });
-    if (isPlayerBanned(claims.playerId)) {
-      return res.status(403).json({ code: "PLAYER_BANNED", error: PLAYER_BANNED_MESSAGE });
-    }
-    if (isOrgBanned(claims.orgId)) {
-      return res.status(403).json({ code: "ORG_BANNED", error: ORG_BANNED_MESSAGE });
-    }
-    req.priceUser = claims;
-    next();
-  } catch (error) {
-    console.error("Price access check failed:", error.message);
-    res.status(500).json({ error: "Could not verify Price Tracker access" });
-  }
-}
-
-// Verify the user's key with STATURE. The raw key is never written to MongoDB or logs.
-app.post("/api/access/verify", async (req, res) => {
-  try {
-    const apiKey = String(req.body?.apiKey || "").trim();
-    if (apiKey.length < 8 || apiKey.length > 500) {
-      return res.status(400).json({ error: "A valid STATURE API key is required" });
-    }
-    // Make requests sequentially: this avoids an unnecessary burst against a
-    // player's STATURE API allowance during registration.
-    const keyInfo = await statureGet("key", "info", apiKey);
-    const orgInfo = await statureGet("org", "basic", apiKey);
-    const playerId = keyInfo?.data?.info?.owner;
-    const orgId = orgInfo?.data?.basic?.id;
-    if (playerId === undefined || playerId === null || String(playerId).trim() === "") {
-      return res.status(403).json({ error: "Could not identify the player who owns this API key" });
-    }
-    if (orgId === undefined || orgId === null || String(orgId).trim() === "") {
-      return res.status(403).json({ error: "Could not verify your organisation. Ensure your key has org:basic permission." });
-    }
-    if (isPlayerBanned(playerId)) {
-      return res.status(403).json({ code: "PLAYER_BANNED", error: PLAYER_BANNED_MESSAGE });
-    }
-    if (isOrgBanned(orgId)) {
-      return res.status(403).json({ code: "ORG_BANNED", error: ORG_BANNED_MESSAGE });
-    }
-    const now = Math.floor(Date.now() / 1000);
-    const token = signAccessToken({
-      playerId: String(playerId),
-      orgId: String(orgId),
-      iat: now,
-      exp: now + ACCESS_TOKEN_TTL_SECONDS,
-      scope: "price-tracker"
-    });
-    res.json({ ok: true, token, playerId: String(playerId), orgId: String(orgId), expiresAt: now + ACCESS_TOKEN_TTL_SECONDS });
-  } catch (error) {
-    if (error.statureCode === "rate_limit_exceeded" || error.httpStatus === 429) {
-      const retryAfter = Math.max(30, Number(error.retryAfter) || 60);
-      res.set("Retry-After", String(retryAfter));
-      return res.status(429).json({
-        ok: false,
-        code: "STATURE_RATE_LIMIT",
-        error: `STATURE API request limit reached. Please wait ${retryAfter} seconds, then retry verification. This is temporary and is not a ban.`
-      });
-    }
-    console.error("STATURE access verification failed:", error.message);
-    res.status(502).json({
-      ok: false,
-      code: "STATURE_VERIFICATION_FAILED",
-      error: `STATURE verification failed: ${error.message}`
-    });
-  }
-});
 
 app.get("/", (req, res) => {
   res.json({ service: "STATURE Price Tracker", status: "online" });
@@ -285,7 +138,7 @@ async function getPriceExtremes(match = {}) {
 }
 
 // Save price observations.
-app.post("/api/observations", requirePriceAccess, async (req, res) => {
+app.post("/api/observations", async (req, res) => {
   try {
     const incoming = req.body.observations;
     if (!Array.isArray(incoming) || incoming.length === 0 || incoming.length > 100) {
@@ -328,7 +181,7 @@ app.post("/api/observations", requirePriceAccess, async (req, res) => {
 });
 
 // Retrieve latest prices.
-app.get("/api/prices", requirePriceAccess, async (req, res) => {
+app.get("/api/prices", async (req, res) => {
   try {
     const match = {};
     if (req.query.destination) {
@@ -357,7 +210,7 @@ app.get("/api/prices", requirePriceAccess, async (req, res) => {
 });
 
 // Historical extremes for a searched item.
-app.get("/api/history", requirePriceAccess, async (req, res) => {
+app.get("/api/history", async (req, res) => {
   try {
     const match = {};
     if (req.query.item) {
@@ -383,7 +236,7 @@ app.get("/api/history", requirePriceAccess, async (req, res) => {
 });
 
 // All historical extremes in one request.
-app.get("/api/extremes", requirePriceAccess, async (req, res) => {
+app.get("/api/extremes", async (req, res) => {
   try {
     const history = await getPriceExtremes();
     res.json({ ok: true, count: history.length, history });
@@ -393,142 +246,76 @@ app.get("/api/extremes", requirePriceAccess, async (req, res) => {
   }
 });
 
-// Store actual completed travel sales. The unique sourceKey prevents repeated page scans
-// from recording the same visible transaction more than once.
-app.post("/api/travel-sales", requirePriceAccess, async (req, res) => {
-  try {
-    const incoming = req.body?.sales;
-    if (!Array.isArray(incoming) || incoming.length < 1 || incoming.length > 100) {
-      return res.status(400).json({ error: "Send between 1 and 100 completed sales" });
-    }
-    const playerId = String(req.priceUser.playerId);
-    let saved = 0;
-    for (const sale of incoming) {
-      const sourceKey = String(sale?.sourceKey || "").trim();
-      const itemName = String(sale?.itemName || "").trim();
-      const destination = String(sale?.destination || "").trim();
-      const quantity = Number(sale?.quantity);
-      const proceeds = Number(sale?.proceeds);
-      const profit = Number(sale?.profit);
-      const transactionTime = Number(sale?.transactionTime);
-      const soldAt = new Date(transactionTime * 1000);
-      if (!/^[a-f0-9]{8,64}$/i.test(sourceKey) || !itemName || itemName.length > 100 ||
-          !destination || destination.length > 80 || !Number.isInteger(quantity) || quantity < 1 || quantity > 100000 ||
-          !Number.isFinite(proceeds) || proceeds <= 0 || !Number.isFinite(profit) ||
-          !Number.isInteger(transactionTime) || Number.isNaN(soldAt.getTime()) ||
-          soldAt.getTime() > Date.now() + 5 * 60000 ||
-          soldAt.getTime() < Date.now() - 10 * 86400000) continue;
-
-      const result = await travelSales.updateOne(
-        { playerId, sourceKey },
-        { $setOnInsert: { playerId, sourceKey, itemName, destination, quantity,
-          proceeds: Math.round(proceeds), profit: Math.round(profit), soldAt,
-          transactionTime, sourceVersion: 2, createdAt: new Date() } },
-        { upsert: true }
-      );
-      if (result.upsertedCount) saved++;
-    }
-    res.json({ ok: true, received: incoming.length, saved });
-  } catch (error) {
-    console.error("Travel sale save failed:", error);
-    res.status(500).json({ error: "Could not save completed travel sales" });
-  }
-});
-
-// Return the player's realised profit for the last three UTC calendar days.
-app.get("/api/travel-profit", requirePriceAccess, async (req, res) => {
-  try {
-    const timeZone = "UTC";
-    const dateKey = date => new Date(date).toISOString().slice(0, 10);
-    const today = dateKey(new Date());
-    const keys = [0, 1, 2].map(offset => {
-      const d = new Date(`${today}T12:00:00Z`);
-      d.setUTCDate(d.getUTCDate() - offset);
-      return dateKey(d);
-    });
-    const since = new Date(Date.now() - 4 * 86400000);
-    const rows = await travelSales.find({
-      playerId: String(req.priceUser.playerId), sourceVersion: 2, soldAt: { $gte: since }
-    }).sort({ createdAt: 1, soldAt: 1 }).toArray();
-
-    // Only sourceVersion 2 records are included. These are keyed by the exact
-    // STATURE money API travel_sell transaction timestamp and wallet snapshot.
-    // Legacy relative-time records remain in MongoDB but are excluded.
-    const days = keys.map(key => {
-      const dayRows = rows.filter(row => dateKey(new Date(row.soldAt)) === key);
-      const unique = new Map();
-      for (const row of dayRows) {
-        const fingerprint = [
-          Number(row.quantity || 0),
-          String(row.itemName || "").trim().toLowerCase().replace(/\\s+/g, " "),
-          String(row.destination || "").trim().toLowerCase().replace(/\\s+/g, " "),
-          Number(row.proceeds || 0),
-          Number(row.profit || 0)
-        ].join("|");
-        if (!unique.has(fingerprint)) unique.set(fingerprint, row);
-      }
-      const matches = [...unique.values()];
-      return {
-        date: key,
-        profit: matches.reduce((sum, row) => sum + Number(row.profit || 0), 0),
-        sales: matches.length,
-        proceeds: matches.reduce((sum, row) => sum + Number(row.proceeds || 0), 0)
-      };
-    });
-    res.json({ ok: true, timeZone, days, totalProfit: days.reduce((sum, day) => sum + day.profit, 0),
-      totalSales: days.reduce((sum, day) => sum + day.sales, 0), asOf: new Date() });
-  } catch (error) {
-    console.error("Travel profit retrieval failed:", error);
-    res.status(500).json({ error: "Could not retrieve travel profit" });
-  }
-});
-
 // Receive one participating player's travel status. API keys must never be sent here.
-// A null travel value clears active travel but preserves the player's last logged location.
+// A null travel value removes the player's previous active travel report.
 app.post("/api/player-status", async (req, res) => {
   try {
     const playerId = String(req.body?.playerId ?? "").trim();
-    const travel = req.body?.travel ?? null;
-    const lastLocation = req.body?.lastLocation == null ? null : String(req.body.lastLocation).trim().toLowerCase();
+    const travel = req.body?.travel;
 
     if (!playerId || playerId.length > 80) {
       return res.status(400).json({ error: "A valid playerId is required" });
     }
-    if (lastLocation !== null && !/^[a-z0-9_-]{1,80}$/.test(lastLocation)) {
-      return res.status(400).json({ error: "Invalid lastLocation" });
+
+    if (travel === null || travel === undefined) {
+      await playerStatuses.deleteOne({ playerId });
+      return res.json({ ok: true, travelling: false, removed: true });
     }
 
-    const update = { $set: { playerId, updatedAt: new Date() } };
-    if (lastLocation) update.$set.lastLocation = lastLocation;
-
-    let travelling = false;
-    let destination = null;
-    if (travel !== null) {
-      if (!travel || typeof travel !== "object" || Array.isArray(travel)) {
-        return res.status(400).json({ error: "travel must be an object or null" });
-      }
-      const city = String(travel.city ?? "").trim().toLowerCase();
-      const state = String(travel.state ?? "").trim().toLowerCase();
-      const departed = Number(travel.departed);
-      const arrives = Number(travel.arrives);
-      const nowSeconds = Math.floor(Date.now() / 1000);
-      if (!/^[a-z0-9_-]{1,80}$/.test(city) || !["outbound", "inbound"].includes(state) ||
-          !Number.isInteger(departed) || !Number.isInteger(arrives) || arrives <= departed) {
-        return res.status(400).json({ error: "Invalid travel data" });
-      }
-      if (arrives > nowSeconds && departed <= nowSeconds + 300) {
-        const homeDestination = String(process.env.HOME_DESTINATION || "greyhaven").trim().toLowerCase();
-        destination = state === "inbound" ? homeDestination : city;
-        travelling = true;
-        Object.assign(update.$set, { city: destination, travelCity: city, state, departed, arrives });
-      }
+    if (!travel || typeof travel !== "object" || Array.isArray(travel)) {
+      return res.status(400).json({ error: "travel must be an object or null" });
     }
 
-    if (!travelling) {
-      update.$unset = { city: "", travelCity: "", state: "", departed: "", arrives: "" };
+    const city = String(travel.city ?? "").trim().toLowerCase();
+    const state = String(travel.state ?? "").trim().toLowerCase();
+    const departed = Number(travel.departed);
+    const arrives = Number(travel.arrives);
+    const nowSeconds = Math.floor(Date.now() / 1000);
+
+    if (!/^[a-z0-9_-]{1,80}$/.test(city) ||
+        !["outbound", "inbound"].includes(state) ||
+        !Number.isInteger(departed) || !Number.isInteger(arrives) ||
+        arrives <= departed) {
+      return res.status(400).json({ error: "Invalid travel data" });
     }
-    await playerStatuses.updateOne({ playerId }, update, { upsert: true });
-    res.json({ ok: true, travelling, destination, lastLocation: lastLocation || null });
+
+    // STATURE reports the city being travelled from/to in `travel.city`.
+    // Outbound journeys count toward that city. Inbound journeys are returns
+    // to the player's home destination, configured with HOME_DESTINATION.
+    const homeDestination = String(process.env.HOME_DESTINATION || "greyhaven")
+      .trim().toLowerCase();
+    const destination = state === "inbound" ? homeDestination : city;
+
+    // Do not count journeys that have already arrived or have not yet departed.
+    if (arrives <= nowSeconds || departed > nowSeconds + 300) {
+      await playerStatuses.deleteOne({ playerId });
+      return res.json({ ok: true, travelling: false, removed: true });
+    }
+
+    const updatedAt = new Date();
+    await playerStatuses.updateOne(
+      { playerId },
+      {
+        $set: {
+          playerId,
+          city: destination,
+          travelCity: city,
+          state,
+          departed,
+          arrives,
+          updatedAt
+        }
+      },
+      { upsert: true }
+    );
+
+    res.json({
+      ok: true,
+      travelling: true,
+      destination,
+      direction: state,
+      updatedAt
+    });
   } catch (error) {
     console.error(error);
     res.status(500).json({ error: "Could not save player status" });
@@ -540,26 +327,32 @@ app.get("/api/player-status", async (req, res) => {
   try {
     const nowSeconds = Math.floor(Date.now() / 1000);
     const staleBefore = new Date(Date.now() - 3 * 60 * 1000);
-    const presentRows = await playerStatuses.aggregate([
-      { $match: { lastLocation: { $type: "string", $ne: "" } } },
-      { $group: { _id: "$lastLocation", there: { $sum: 1 } } }
+
+    const destinations = await playerStatuses.aggregate([
+      {
+        $match: {
+          state: { $in: ["outbound", "inbound"] },
+          arrives: { $gt: nowSeconds },
+          departed: { $lte: nowSeconds },
+          updatedAt: { $gte: staleBefore }
+        }
+      },
+      {
+        $group: {
+          _id: "$city",
+          travelling: { $sum: 1 }
+        }
+      },
+      { $sort: { _id: 1 } }
     ]).toArray();
-    const travellingRows = await playerStatuses.aggregate([
-      { $match: { state: { $in: ["outbound", "inbound"] }, arrives: { $gt: nowSeconds },
-        departed: { $lte: nowSeconds }, updatedAt: { $gte: staleBefore } } },
-      { $group: { _id: "$city", travelling: { $sum: 1 } } }
-    ]).toArray();
-    const merged = new Map();
-    presentRows.forEach(row => merged.set(row._id, { destination: row._id, there: row.there, travelling: 0 }));
-    travellingRows.forEach(row => {
-      const entry = merged.get(row._id) || { destination: row._id, there: 0, travelling: 0 };
-      entry.travelling = row.travelling;
-      merged.set(row._id, entry);
-    });
-    const counts = [...merged.values()].sort((a, b) => a.destination.localeCompare(b.destination));
-    const totalThere = counts.reduce((sum, item) => sum + item.there, 0);
-    const totalTravelling = counts.reduce((sum, item) => sum + item.travelling, 0);
-    res.json({ ok: true, totalThere, totalTravelling, count: counts.length, counts, asOf: new Date() });
+
+    const counts = destinations.map(item => ({
+      destination: item._id,
+      travelling: item.travelling
+    }));
+    const total = counts.reduce((sum, item) => sum + item.travelling, 0);
+
+    res.json({ ok: true, total, count: counts.length, destinations, counts, asOf: new Date() });
   } catch (error) {
     console.error(error);
     res.status(500).json({ error: "Could not retrieve player counts" });
@@ -759,7 +552,6 @@ app.get("/api/hospital-status", async (req, res) => {
 });
 
 async function start() {
-  tokenSecret();
   const uri = process.env.MONGODB_URI;
   if (!uri) throw new Error("MONGODB_URI environment variable is missing");
 
@@ -770,7 +562,6 @@ async function start() {
   observations = db.collection("price_observations");
   playerStatuses = db.collection("player_statuses");
   hospitalStatuses = db.collection("hospital_statuses");
-  travelSales = db.collection("travel_sales");
 
   await observations.createIndex({
     destination: 1,
@@ -782,8 +573,6 @@ async function start() {
 
   await playerStatuses.createIndex({ playerId: 1 }, { unique: true });
   await hospitalStatuses.createIndex({ playerId: 1 }, { unique: true });
-  await travelSales.createIndex({ playerId: 1, sourceKey: 1 }, { unique: true });
-  await travelSales.createIndex({ playerId: 1, soldAt: -1 });
   await hospitalStatuses.createIndex({ state: 1, until: 1, updatedAt: -1 });
   await playerStatuses.createIndex({ city: 1, arrives: 1 });
   await playerStatuses.createIndex(
