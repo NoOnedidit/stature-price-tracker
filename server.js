@@ -465,75 +465,51 @@ app.get("/api/travel-profit", requirePriceAccess, async (req, res) => {
 });
 
 // Receive one participating player's travel status. API keys must never be sent here.
-// A null travel value removes the player's previous active travel report.
+// A null travel value clears active travel but preserves the player's last logged location.
 app.post("/api/player-status", async (req, res) => {
   try {
     const playerId = String(req.body?.playerId ?? "").trim();
-    const travel = req.body?.travel;
+    const travel = req.body?.travel ?? null;
+    const lastLocation = req.body?.lastLocation == null ? null : String(req.body.lastLocation).trim().toLowerCase();
 
     if (!playerId || playerId.length > 80) {
       return res.status(400).json({ error: "A valid playerId is required" });
     }
-
-    if (travel === null || travel === undefined) {
-      await playerStatuses.deleteOne({ playerId });
-      return res.json({ ok: true, travelling: false, removed: true });
+    if (lastLocation !== null && !/^[a-z0-9_-]{1,80}$/.test(lastLocation)) {
+      return res.status(400).json({ error: "Invalid lastLocation" });
     }
 
-    if (!travel || typeof travel !== "object" || Array.isArray(travel)) {
-      return res.status(400).json({ error: "travel must be an object or null" });
+    const update = { $set: { playerId, updatedAt: new Date() } };
+    if (lastLocation) update.$set.lastLocation = lastLocation;
+
+    let travelling = false;
+    let destination = null;
+    if (travel !== null) {
+      if (!travel || typeof travel !== "object" || Array.isArray(travel)) {
+        return res.status(400).json({ error: "travel must be an object or null" });
+      }
+      const city = String(travel.city ?? "").trim().toLowerCase();
+      const state = String(travel.state ?? "").trim().toLowerCase();
+      const departed = Number(travel.departed);
+      const arrives = Number(travel.arrives);
+      const nowSeconds = Math.floor(Date.now() / 1000);
+      if (!/^[a-z0-9_-]{1,80}$/.test(city) || !["outbound", "inbound"].includes(state) ||
+          !Number.isInteger(departed) || !Number.isInteger(arrives) || arrives <= departed) {
+        return res.status(400).json({ error: "Invalid travel data" });
+      }
+      if (arrives > nowSeconds && departed <= nowSeconds + 300) {
+        const homeDestination = String(process.env.HOME_DESTINATION || "greyhaven").trim().toLowerCase();
+        destination = state === "inbound" ? homeDestination : city;
+        travelling = true;
+        Object.assign(update.$set, { city: destination, travelCity: city, state, departed, arrives });
+      }
     }
 
-    const city = String(travel.city ?? "").trim().toLowerCase();
-    const state = String(travel.state ?? "").trim().toLowerCase();
-    const departed = Number(travel.departed);
-    const arrives = Number(travel.arrives);
-    const nowSeconds = Math.floor(Date.now() / 1000);
-
-    if (!/^[a-z0-9_-]{1,80}$/.test(city) ||
-        !["outbound", "inbound"].includes(state) ||
-        !Number.isInteger(departed) || !Number.isInteger(arrives) ||
-        arrives <= departed) {
-      return res.status(400).json({ error: "Invalid travel data" });
+    if (!travelling) {
+      update.$unset = { city: "", travelCity: "", state: "", departed: "", arrives: "" };
     }
-
-    // STATURE reports the city being travelled from/to in `travel.city`.
-    // Outbound journeys count toward that city. Inbound journeys are returns
-    // to the player's home destination, configured with HOME_DESTINATION.
-    const homeDestination = String(process.env.HOME_DESTINATION || "greyhaven")
-      .trim().toLowerCase();
-    const destination = state === "inbound" ? homeDestination : city;
-
-    // Do not count journeys that have already arrived or have not yet departed.
-    if (arrives <= nowSeconds || departed > nowSeconds + 300) {
-      await playerStatuses.deleteOne({ playerId });
-      return res.json({ ok: true, travelling: false, removed: true });
-    }
-
-    const updatedAt = new Date();
-    await playerStatuses.updateOne(
-      { playerId },
-      {
-        $set: {
-          playerId,
-          city: destination,
-          travelCity: city,
-          state,
-          departed,
-          arrives,
-          updatedAt
-        }
-      },
-      { upsert: true }
-    );
-
-    res.json({
-      ok: true,
-      travelling: true,
-      destination,
-      direction: state,
-      updatedAt
-    });
+    await playerStatuses.updateOne({ playerId }, update, { upsert: true });
+    res.json({ ok: true, travelling, destination, lastLocation: lastLocation || null });
   } catch (error) {
     console.error(error);
     res.status(500).json({ error: "Could not save player status" });
@@ -545,32 +521,26 @@ app.get("/api/player-status", async (req, res) => {
   try {
     const nowSeconds = Math.floor(Date.now() / 1000);
     const staleBefore = new Date(Date.now() - 3 * 60 * 1000);
-
-    const destinations = await playerStatuses.aggregate([
-      {
-        $match: {
-          state: { $in: ["outbound", "inbound"] },
-          arrives: { $gt: nowSeconds },
-          departed: { $lte: nowSeconds },
-          updatedAt: { $gte: staleBefore }
-        }
-      },
-      {
-        $group: {
-          _id: "$city",
-          travelling: { $sum: 1 }
-        }
-      },
-      { $sort: { _id: 1 } }
+    const presentRows = await playerStatuses.aggregate([
+      { $match: { lastLocation: { $type: "string", $ne: "" } } },
+      { $group: { _id: "$lastLocation", there: { $sum: 1 } } }
     ]).toArray();
-
-    const counts = destinations.map(item => ({
-      destination: item._id,
-      travelling: item.travelling
-    }));
-    const total = counts.reduce((sum, item) => sum + item.travelling, 0);
-
-    res.json({ ok: true, total, count: counts.length, destinations, counts, asOf: new Date() });
+    const travellingRows = await playerStatuses.aggregate([
+      { $match: { state: { $in: ["outbound", "inbound"] }, arrives: { $gt: nowSeconds },
+        departed: { $lte: nowSeconds }, updatedAt: { $gte: staleBefore } } },
+      { $group: { _id: "$city", travelling: { $sum: 1 } } }
+    ]).toArray();
+    const merged = new Map();
+    presentRows.forEach(row => merged.set(row._id, { destination: row._id, there: row.there, travelling: 0 }));
+    travellingRows.forEach(row => {
+      const entry = merged.get(row._id) || { destination: row._id, there: 0, travelling: 0 };
+      entry.travelling = row.travelling;
+      merged.set(row._id, entry);
+    });
+    const counts = [...merged.values()].sort((a, b) => a.destination.localeCompare(b.destination));
+    const totalThere = counts.reduce((sum, item) => sum + item.there, 0);
+    const totalTravelling = counts.reduce((sum, item) => sum + item.travelling, 0);
+    res.json({ ok: true, totalThere, totalTravelling, count: counts.length, counts, asOf: new Date() });
   } catch (error) {
     console.error(error);
     res.status(500).json({ error: "Could not retrieve player counts" });
