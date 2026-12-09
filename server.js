@@ -410,17 +410,20 @@ app.post("/api/travel-sales", requirePriceAccess, async (req, res) => {
       const quantity = Number(sale?.quantity);
       const proceeds = Number(sale?.proceeds);
       const profit = Number(sale?.profit);
-      const soldAt = new Date(sale?.soldAt);
+      const transactionTime = Number(sale?.transactionTime);
+      const soldAt = new Date(transactionTime * 1000);
       if (!/^[a-f0-9]{8,64}$/i.test(sourceKey) || !itemName || itemName.length > 100 ||
           !destination || destination.length > 80 || !Number.isInteger(quantity) || quantity < 1 || quantity > 100000 ||
-          !Number.isFinite(proceeds) || proceeds < 0 || !Number.isFinite(profit) ||
-          Number.isNaN(soldAt.getTime()) || soldAt.getTime() > Date.now() + 5 * 60000 ||
+          !Number.isFinite(proceeds) || proceeds <= 0 || !Number.isFinite(profit) ||
+          !Number.isInteger(transactionTime) || Number.isNaN(soldAt.getTime()) ||
+          soldAt.getTime() > Date.now() + 5 * 60000 ||
           soldAt.getTime() < Date.now() - 10 * 86400000) continue;
+
       const result = await travelSales.updateOne(
         { playerId, sourceKey },
         { $setOnInsert: { playerId, sourceKey, itemName, destination, quantity,
           proceeds: Math.round(proceeds), profit: Math.round(profit), soldAt,
-          createdAt: new Date() } },
+          transactionTime, sourceVersion: 2, createdAt: new Date() } },
         { upsert: true }
       );
       if (result.upsertedCount) saved++;
@@ -445,13 +448,12 @@ app.get("/api/travel-profit", requirePriceAccess, async (req, res) => {
     });
     const since = new Date(Date.now() - 4 * 86400000);
     const rows = await travelSales.find({
-      playerId: String(req.priceUser.playerId), soldAt: { $gte: since }
+      playerId: String(req.priceUser.playerId), sourceVersion: 2, soldAt: { $gte: since }
     }).sort({ createdAt: 1, soldAt: 1 }).toArray();
 
-    // Older script versions included the changing "2h ago"/"3h ago" label
-    // in sourceKey, which could store the same sale more than once.
-    // Collapse matching sale fingerprints per calendar day when calculating
-    // totals, so historical duplicates do not inflate the displayed profit.
+    // Only sourceVersion 2 records are included. These are keyed by the exact
+    // STATURE money API travel_sell transaction timestamp and wallet snapshot.
+    // Legacy relative-time records remain in MongoDB but are excluded.
     const days = keys.map(key => {
       const dayRows = rows.filter(row => dateKey(new Date(row.soldAt)) === key);
       const unique = new Map();
@@ -523,4 +525,278 @@ app.post("/api/player-status", async (req, res) => {
     }
 
     if (!travelling) {
-      update.$unset = { city: "", tra
+      update.$unset = { city: "", travelCity: "", state: "", departed: "", arrives: "" };
+    }
+    await playerStatuses.updateOne({ playerId }, update, { upsert: true });
+    res.json({ ok: true, travelling, destination, lastLocation: lastLocation || null });
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ error: "Could not save player status" });
+  }
+});
+
+// Return destination counts only; individual player IDs are not exposed.
+app.get("/api/player-status", async (req, res) => {
+  try {
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    const staleBefore = new Date(Date.now() - 3 * 60 * 1000);
+    const presentRows = await playerStatuses.aggregate([
+      { $match: { lastLocation: { $type: "string", $ne: "" } } },
+      { $group: { _id: "$lastLocation", there: { $sum: 1 } } }
+    ]).toArray();
+    const travellingRows = await playerStatuses.aggregate([
+      { $match: { state: { $in: ["outbound", "inbound"] }, arrives: { $gt: nowSeconds },
+        departed: { $lte: nowSeconds }, updatedAt: { $gte: staleBefore } } },
+      { $group: { _id: "$city", travelling: { $sum: 1 } } }
+    ]).toArray();
+    const merged = new Map();
+    presentRows.forEach(row => merged.set(row._id, { destination: row._id, there: row.there, travelling: 0 }));
+    travellingRows.forEach(row => {
+      const entry = merged.get(row._id) || { destination: row._id, there: 0, travelling: 0 };
+      entry.travelling = row.travelling;
+      merged.set(row._id, entry);
+    });
+    const counts = [...merged.values()].sort((a, b) => a.destination.localeCompare(b.destination));
+    const totalThere = counts.reduce((sum, item) => sum + item.there, 0);
+    const totalTravelling = counts.reduce((sum, item) => sum + item.travelling, 0);
+    res.json({ ok: true, totalThere, totalTravelling, count: counts.length, counts, asOf: new Date() });
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ error: "Could not retrieve player counts" });
+  }
+});
+
+// Let a player withdraw their report. This does not revoke their local API key.
+app.delete("/api/player-status", async (req, res) => {
+  try {
+    const playerId = String(req.query.playerId ?? "").trim();
+    if (!playerId || playerId.length > 80) {
+      return res.status(400).json({ error: "A valid playerId query parameter is required" });
+    }
+    const result = await playerStatuses.deleteOne({ playerId });
+    res.json({ ok: true, removed: result.deletedCount > 0 });
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ error: "Could not remove player status" });
+  }
+});
+
+
+// --------------------------------------------------
+// FLOCK HOSPITAL WATCH
+// --------------------------------------------------
+
+function hospitalProfileUrl(playerId) {
+  return `https://playstature.com/index.php?page=profile&id=${encodeURIComponent(playerId)}`;
+}
+
+async function sendHospitalDiscordAlert(playerId, until) {
+  const webhookUrl = process.env.DISCORD_WEBHOOK_URL;
+  if (!webhookUrl) return { sent: false, reason: "webhook_not_configured" };
+
+  const roleId = String(process.env.DISCORD_ROLE_ID || "").trim();
+  const validRoleId = /^\d{17,20}$/.test(roleId);
+  const message = [
+    validRoleId ? `<@&${roleId}>` : null,
+    "🚨 WeeWoo WeeWoo!",
+    "[Someone's in the hospital](https://playstature.com/hospital.php)",
+    `Estimated release: <t:${until}:R>`
+  ].filter(Boolean).join("\n");
+
+  const response = await fetch(webhookUrl, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      content: message,
+      allowed_mentions: validRoleId
+        ? { parse: [], roles: [roleId] }
+        : { parse: [] }
+    })
+  });
+
+  if (!response.ok) {
+    const detail = await response.text().catch(() => "");
+    throw new Error(`Discord webhook returned HTTP ${response.status}${detail ? `: ${detail.slice(0, 200)}` : ""}`);
+  }
+  return { sent: true };
+}
+
+// Receive a participating player's own hospital state. API keys must never be sent here.
+// The client verifies that the key belongs to a member of The Flock before reporting.
+app.post("/api/hospital-status", async (req, res) => {
+  try {
+    const playerId = String(req.body?.playerId ?? "").trim();
+    const state = String(req.body?.state ?? "").trim().toLowerCase();
+    const untilValue = req.body?.until;
+
+    if (!/^[a-zA-Z0-9_-]{1,80}$/.test(playerId)) {
+      return res.status(400).json({ error: "A valid playerId is required" });
+    }
+    if (!["hospital", "okay"].includes(state)) {
+      return res.status(400).json({ error: "state must be hospital or okay" });
+    }
+
+    let until = null;
+    if (state === "hospital") {
+      until = Number(untilValue);
+      if (!Number.isSafeInteger(until) || until <= 0) {
+        return res.status(400).json({ error: "A valid hospital release timestamp is required" });
+      }
+    }
+
+    const now = new Date();
+    const existing = await hospitalStatuses.findOne({ playerId });
+    const wasHospital = existing?.state === "hospital";
+    const startingEpisode = state === "hospital" && !wasHospital;
+
+    if (state === "okay") {
+      await hospitalStatuses.updateOne(
+        { playerId },
+        {
+          $set: {
+            playerId,
+            state: "okay",
+            until: null,
+            updatedAt: now
+          },
+          $unset: {
+            episodeStartedAt: "",
+            notificationSentAt: ""
+          }
+        },
+        { upsert: true }
+      );
+      return res.json({ ok: true, state: "okay", notified: false });
+    }
+
+    const episodeStartedAt = startingEpisode
+      ? now
+      : (existing?.episodeStartedAt || now);
+
+    await hospitalStatuses.updateOne(
+      { playerId },
+      {
+        $set: {
+          playerId,
+          state: "hospital",
+          until,
+          episodeStartedAt,
+          updatedAt: now
+        },
+      },
+      { upsert: true }
+    );
+
+    // Send only once per continuous hospital episode. If Discord is unavailable,
+    // notificationSentAt remains unset and the next client report retries it.
+    const latest = await hospitalStatuses.findOne({ playerId });
+    let notified = Boolean(latest?.notificationSentAt);
+
+    if (!notified) {
+      try {
+        const result = await sendHospitalDiscordAlert(playerId, until);
+        if (result.sent) {
+          await hospitalStatuses.updateOne(
+            { playerId, state: "hospital" },
+            { $set: { notificationSentAt: new Date() } }
+          );
+          notified = true;
+        }
+      } catch (discordError) {
+        console.error("Hospital Watch Discord notification failed:", discordError.message);
+        return res.status(502).json({
+          ok: false,
+          state: "hospital",
+          saved: true,
+          notified: false,
+          error: "Hospital status saved, but Discord notification failed; it will be retried."
+        });
+      }
+    }
+
+    res.json({
+      ok: true,
+      state: "hospital",
+      until,
+      notified,
+      notificationConfigured: Boolean(process.env.DISCORD_WEBHOOK_URL)
+    });
+  } catch (error) {
+    console.error("Hospital Watch report failed:", error);
+    res.status(500).json({ error: "Could not save hospital status" });
+  }
+});
+
+// Return only currently reported hospitalised players; stale reports disappear after 3 minutes.
+app.get("/api/hospital-status", async (req, res) => {
+  try {
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    const staleBefore = new Date(Date.now() - 3 * 60 * 1000);
+    const players = await hospitalStatuses.find({
+      state: "hospital",
+      until: { $gt: nowSeconds },
+      updatedAt: { $gte: staleBefore }
+    }, {
+      projection: { _id: 0, playerId: 1, until: 1, episodeStartedAt: 1, updatedAt: 1 }
+    }).sort({ until: 1 }).limit(200).toArray();
+
+    res.json({
+      ok: true,
+      count: players.length,
+      players: players.map(player => ({
+        playerId: player.playerId,
+        until: player.until,
+        detectedAt: player.episodeStartedAt,
+        updatedAt: player.updatedAt,
+        profileUrl: hospitalProfileUrl(player.playerId)
+      })),
+      asOf: new Date()
+    });
+  } catch (error) {
+    console.error("Hospital Watch roster failed:", error);
+    res.status(500).json({ error: "Could not retrieve hospital status" });
+  }
+});
+
+async function start() {
+  tokenSecret();
+  const uri = process.env.MONGODB_URI;
+  if (!uri) throw new Error("MONGODB_URI environment variable is missing");
+
+  const client = new MongoClient(uri);
+  await client.connect();
+
+  db = client.db(process.env.DB_NAME || "stature");
+  observations = db.collection("price_observations");
+  playerStatuses = db.collection("player_statuses");
+  hospitalStatuses = db.collection("hospital_statuses");
+  travelSales = db.collection("travel_sales");
+
+  await observations.createIndex({
+    destination: 1,
+    item: 1,
+    category: 1,
+    observedAt: -1
+  });
+  await observations.createIndex({ itemName: 1, observedAt: -1 });
+
+  await playerStatuses.createIndex({ playerId: 1 }, { unique: true });
+  await hospitalStatuses.createIndex({ playerId: 1 }, { unique: true });
+  await travelSales.createIndex({ playerId: 1, sourceKey: 1 }, { unique: true });
+  await travelSales.createIndex({ playerId: 1, soldAt: -1 });
+  await hospitalStatuses.createIndex({ state: 1, until: 1, updatedAt: -1 });
+  await playerStatuses.createIndex({ city: 1, arrives: 1 });
+  await playerStatuses.createIndex(
+    { updatedAt: 1 },
+    { expireAfterSeconds: 180 }
+  );
+
+  app.listen(PORT, "0.0.0.0", () => {
+    console.log(`STATURE tracker API running on port ${PORT}`);
+  });
+}
+
+start().catch(error => {
+  console.error("Startup failed:", error);
+  process.exit(1);
+});
