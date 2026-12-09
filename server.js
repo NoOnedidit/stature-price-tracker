@@ -1,3 +1,6 @@
+// The Flock's Price Tracker — backend v2.6.3
+// Includes clock-aligned half-hour player arrival counts.
+
 const express = require("express");
 const cors = require("cors");
 const { MongoClient } = require("mongodb");
@@ -529,257 +532,6 @@ app.post("/api/player-status", async (req, res) => {
       const state = String(travel.state ?? "").trim().toLowerCase();
       const departed = Number(travel.departed);
       const arrives = Number(travel.arrives);
-      const nowSeconds = Math.floor(Daigh: sell.high
-    });
-  }
-  return history;
-}
-
-// Save price observations.
-app.post("/api/observations", requirePriceAccess, async (req, res) => {
-  try {
-    const incoming = req.body.observations;
-    if (!Array.isArray(incoming) || incoming.length === 0 || incoming.length > 100) {
-      return res.status(400).json({ error: "Send between 1 and 100 observations" });
-    }
-
-    const now = new Date();
-    const valid = incoming.filter(item =>
-      item &&
-      typeof item.destination === "string" &&
-      typeof item.item === "string" &&
-      typeof item.category === "string" &&
-      item.destination.length <= 80 &&
-      item.item.length <= 100 &&
-      ["market", "speciality_shop"].includes(item.category) &&
-      (item.buyPrice === null || (Number.isFinite(item.buyPrice) && item.buyPrice >= 0)) &&
-      (item.sellPrice === null || (Number.isFinite(item.sellPrice) && item.sellPrice >= 0)) &&
-      (item.buyPrice !== null || item.sellPrice !== null)
-    );
-
-    if (!valid.length) return res.status(400).json({ error: "No valid observations" });
-
-    const documents = valid.map(item => ({
-      destination: item.destination,
-      destinationName: String(item.destinationName || item.destination).slice(0, 100),
-      item: item.item,
-      itemName: String(item.itemName || item.item).slice(0, 100),
-      category: item.category,
-      buyPrice: item.buyPrice ?? null,
-      sellPrice: item.sellPrice ?? null,
-      observedAt: now
-    }));
-
-    await observations.insertMany(documents);
-    res.json({ ok: true, saved: documents.length });
-  } catch (error) {
-    console.error(error);
-    res.status(500).json({ error: "Could not save observations" });
-  }
-});
-
-// Retrieve latest prices.
-app.get("/api/prices", requirePriceAccess, async (req, res) => {
-  try {
-    const match = {};
-    if (req.query.destination) {
-      match.destination = String(req.query.destination).slice(0, 80);
-    }
-
-    const prices = await observations.aggregate([
-      { $match: match },
-      { $sort: { observedAt: -1 } },
-      {
-        $group: {
-          _id: { destination: "$destination", item: "$item", category: "$category" },
-          observation: { $first: "$$ROOT" }
-        }
-      },
-      { $replaceRoot: { newRoot: "$observation" } },
-      { $sort: { destination: 1, item: 1 } },
-      { $limit: 1000 }
-    ]).toArray();
-
-    res.json({ ok: true, count: prices.length, prices });
-  } catch (error) {
-    console.error(error);
-    res.status(500).json({ error: "Could not retrieve prices" });
-  }
-});
-
-// Historical extremes for a searched item.
-app.get("/api/history", requirePriceAccess, async (req, res) => {
-  try {
-    const match = {};
-    if (req.query.item) {
-      const term = String(req.query.item).slice(0, 80).trim();
-      if (term) {
-        const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-        match.$or = [
-          { itemName: { $regex: escaped, $options: "i" } },
-          { item: { $regex: escaped, $options: "i" } }
-        ];
-      }
-    }
-    if (req.query.destination) {
-      match.destination = String(req.query.destination).slice(0, 80);
-    }
-
-    const history = await getPriceExtremes(match);
-    res.json({ ok: true, count: history.length, history });
-  } catch (error) {
-    console.error(error);
-    res.status(500).json({ error: "Could not retrieve price history" });
-  }
-});
-
-// All historical extremes in one request.
-app.get("/api/extremes", requirePriceAccess, async (req, res) => {
-  try {
-    const history = await getPriceExtremes();
-    res.json({ ok: true, count: history.length, history });
-  } catch (error) {
-    console.error(error);
-    res.status(500).json({ error: "Could not retrieve historical extremes" });
-  }
-});
-
-// Store travel_sell money transactions. Every API sale is saved immediately as
-// pending; a later Trade Log match enriches the same sourceKey with item/profit data.
-app.post("/api/travel-sales", requirePriceAccess, async (req, res) => {
-  try {
-    const incoming = req.body?.sales;
-    if (!Array.isArray(incoming) || incoming.length < 1 || incoming.length > 100) {
-      return res.status(400).json({ error: "Send between 1 and 100 travel sales" });
-    }
-    const playerId = String(req.priceUser.playerId);
-    let saved = 0;
-    let enriched = 0;
-
-    for (const sale of incoming) {
-      const sourceKey = String(sale?.sourceKey || "").trim();
-      const transactionTime = Number(sale?.transactionTime);
-      const proceeds = Number(sale?.proceeds);
-      const soldAt = new Date(transactionTime * 1000);
-      if (!/^[a-f0-9]{8,64}$/i.test(sourceKey) ||
-          !Number.isInteger(transactionTime) || !Number.isFinite(proceeds) || proceeds <= 0 ||
-          Number.isNaN(soldAt.getTime()) || soldAt.getTime() > Date.now() + 5 * 60000 ||
-          soldAt.getTime() < Date.now() - 10 * 86400000) continue;
-
-      const itemName = String(sale?.itemName || "").trim();
-      const destination = String(sale?.destination || "").trim();
-      const quantity = Number(sale?.quantity);
-      const profit = Number(sale?.profit);
-      const matched = Boolean(itemName && destination && Number.isInteger(quantity) &&
-        quantity >= 1 && quantity <= 100000 && Number.isFinite(profit));
-
-      const pendingDocument = {
-        playerId, sourceKey, status: "pending", itemName: null, destination: null,
-        quantity: null, proceeds: Math.round(proceeds), profit: null, soldAt,
-        transactionTime, sourceVersion: 3, createdAt: new Date()
-      };
-      const inserted = await travelSales.updateOne(
-        { playerId, sourceKey },
-        { $setOnInsert: pendingDocument },
-        { upsert: true }
-      );
-      if (inserted.upsertedCount) saved++;
-
-      // Enrichment is an update, never a second sale. A later unmatched poll
-      // cannot downgrade a previously matched sale back to pending.
-      if (matched) {
-        const update = await travelSales.updateOne(
-          { playerId, sourceKey },
-          { $set: {
-            status: "matched", itemName: itemName.slice(0, 100),
-            destination: destination.slice(0, 80), quantity,
-            proceeds: Math.round(proceeds), profit: Math.round(profit),
-            soldAt, transactionTime, sourceVersion: 3, matchedAt: new Date()
-          } }
-        );
-        if (update.modifiedCount) enriched++;
-      }
-    }
-    res.json({ ok: true, received: incoming.length, saved, enriched });
-  } catch (error) {
-    console.error("Travel sale save failed:", error);
-    res.status(500).json({ error: "Could not save travel sales" });
-  }
-});
-
-// Return confirmed realised profit and unmatched sale proceeds separately.
-app.get("/api/travel-profit", requirePriceAccess, async (req, res) => {
-  try {
-    const dateKey = date => new Date(date).toISOString().slice(0, 10);
-    const today = dateKey(new Date());
-    const keys = [0, 1, 2].map(offset => {
-      const d = new Date(`${today}T12:00:00Z`);
-      d.setUTCDate(d.getUTCDate() - offset);
-      return dateKey(d);
-    });
-    const since = new Date(Date.now() - 4 * 86400000);
-    const rows = await travelSales.find({
-      playerId: String(req.priceUser.playerId),
-      sourceVersion: { $in: [2, 3] },
-      soldAt: { $gte: since }
-    }).sort({ soldAt: 1 }).toArray();
-
-    const days = keys.map(key => {
-      const dayRows = rows.filter(row => dateKey(new Date(row.soldAt)) === key);
-      const confirmed = dayRows.filter(row => row.sourceVersion === 2 || row.status === "matched");
-      const pending = dayRows.filter(row => row.status === "pending");
-      return {
-        date: key,
-        profit: confirmed.reduce((sum, row) => sum + Number(row.profit || 0), 0),
-        sales: confirmed.length,
-        proceeds: confirmed.reduce((sum, row) => sum + Number(row.proceeds || 0), 0),
-        pendingSales: pending.length,
-        pendingProceeds: pending.reduce((sum, row) => sum + Number(row.proceeds || 0), 0)
-      };
-    });
-    res.json({
-      ok: true, timeZone: "UTC", days,
-      totalProfit: days.reduce((sum, day) => sum + day.profit, 0),
-      totalSales: days.reduce((sum, day) => sum + day.sales, 0),
-      totalProceeds: days.reduce((sum, day) => sum + day.proceeds, 0),
-      pendingSales: days.reduce((sum, day) => sum + day.pendingSales, 0),
-      pendingProceeds: days.reduce((sum, day) => sum + day.pendingProceeds, 0),
-      asOf: new Date()
-    });
-  } catch (error) {
-    console.error("Travel profit retrieval failed:", error);
-    res.status(500).json({ error: "Could not retrieve travel profit" });
-  }
-});
-
-// Receive one participating player's travel status. API keys must never be sent here.
-// A null travel value clears active travel but preserves the player's last logged location.
-app.post("/api/player-status", async (req, res) => {
-  try {
-    const playerId = String(req.body?.playerId ?? "").trim();
-    const travel = req.body?.travel ?? null;
-    const lastLocation = req.body?.lastLocation == null ? null : String(req.body.lastLocation).trim().toLowerCase();
-
-    if (!playerId || playerId.length > 80) {
-      return res.status(400).json({ error: "A valid playerId is required" });
-    }
-    if (lastLocation !== null && !/^[a-z0-9_-]{1,80}$/.test(lastLocation)) {
-      return res.status(400).json({ error: "Invalid lastLocation" });
-    }
-
-    const update = { $set: { playerId, updatedAt: new Date() } };
-    if (lastLocation) update.$set.lastLocation = lastLocation;
-
-    let travelling = false;
-    let destination = null;
-    if (travel !== null) {
-      if (!travel || typeof travel !== "object" || Array.isArray(travel)) {
-        return res.status(400).json({ error: "travel must be an object or null" });
-      }
-      const city = String(travel.city ?? "").trim().toLowerCase();
-      const state = String(travel.state ?? "").trim().toLowerCase();
-      const departed = Number(travel.departed);
-      const arrives = Number(travel.arrives);
       const nowSeconds = Math.floor(Date.now() / 1000);
       if (!/^[a-z0-9_-]{1,80}$/.test(city) || !["outbound", "inbound"].includes(state) ||
           !Number.isInteger(departed) || !Number.isInteger(arrives) || arrives <= departed) {
@@ -789,7 +541,19 @@ app.post("/api/player-status", async (req, res) => {
         const homeDestination = String(process.env.HOME_DESTINATION || "greyhaven").trim().toLowerCase();
         destination = state === "inbound" ? homeDestination : city;
         travelling = true;
-        Object.assign(update.$set, { city: destination, travelCity: city, state, departed, arrives });
+        // Store the expected arrival in its clock-aligned half-hour window.
+        // These arrival fields deliberately survive when active travel is cleared.
+        const arrivalWindowStart = Math.floor(arrives / 1800) * 1800;
+        Object.assign(update.$set, {
+          city: destination,
+          travelCity: city,
+          state,
+          departed,
+          arrives,
+          arrivalDestination: destination,
+          arrivalAt: arrives,
+          arrivalWindowStart
+        });
       }
     }
 
@@ -805,30 +569,80 @@ app.post("/api/player-status", async (req, res) => {
 });
 
 // Return destination counts only; individual player IDs are not exposed.
+// Arrival counts use clock-aligned half-hour windows: :00–:29:59 and :30–:59:59.
 app.get("/api/player-status", async (req, res) => {
   try {
-    const nowSeconds = Math.floor(Date.now() / 1000);
-    const staleBefore = new Date(Date.now() - 3 * 60 * 1000);
+    const now = new Date();
+    const nowSeconds = Math.floor(now.getTime() / 1000);
+    const currentWindowStart = Math.floor(nowSeconds / 1800) * 1800;
+    const staleBefore = new Date(now.getTime() - 3 * 60 * 1000);
+
     const presentRows = await playerStatuses.aggregate([
       { $match: { lastLocation: { $type: "string", $ne: "" } } },
       { $group: { _id: "$lastLocation", there: { $sum: 1 } } }
     ]).toArray();
+
     const travellingRows = await playerStatuses.aggregate([
-      { $match: { state: { $in: ["outbound", "inbound"] }, arrives: { $gt: nowSeconds },
-        departed: { $lte: nowSeconds }, updatedAt: { $gte: staleBefore } } },
+      {
+        $match: {
+          state: { $in: ["outbound", "inbound"] },
+          arrives: { $gt: nowSeconds },
+          departed: { $lte: nowSeconds },
+          updatedAt: { $gte: staleBefore }
+        }
+      },
       { $group: { _id: "$city", travelling: { $sum: 1 } } }
     ]).toArray();
+
+    // One document exists per playerId. Repeated status reports for the same
+    // journey therefore update the same arrival record rather than adding counts.
+    const arrivalRows = await playerStatuses.aggregate([
+      {
+        $match: {
+          arrivalWindowStart: currentWindowStart,
+          arrivalDestination: { $type: "string", $ne: "" }
+        }
+      },
+      { $group: { _id: "$arrivalDestination", arrivals: { $sum: 1 } } }
+    ]).toArray();
+
     const merged = new Map();
-    presentRows.forEach(row => merged.set(row._id, { destination: row._id, there: row.there, travelling: 0 }));
+    presentRows.forEach(row => merged.set(row._id, {
+      destination: row._id, there: row.there, travelling: 0, arrivals: 0
+    }));
     travellingRows.forEach(row => {
-      const entry = merged.get(row._id) || { destination: row._id, there: 0, travelling: 0 };
+      const entry = merged.get(row._id) || {
+        destination: row._id, there: 0, travelling: 0, arrivals: 0
+      };
       entry.travelling = row.travelling;
       merged.set(row._id, entry);
     });
-    const counts = [...merged.values()].sort((a, b) => a.destination.localeCompare(b.destination));
+    arrivalRows.forEach(row => {
+      const entry = merged.get(row._id) || {
+        destination: row._id, there: 0, travelling: 0, arrivals: 0
+      };
+      entry.arrivals = row.arrivals;
+      merged.set(row._id, entry);
+    });
+
+    const counts = [...merged.values()].sort((a, b) =>
+      a.destination.localeCompare(b.destination)
+    );
     const totalThere = counts.reduce((sum, item) => sum + item.there, 0);
     const totalTravelling = counts.reduce((sum, item) => sum + item.travelling, 0);
-    res.json({ ok: true, totalThere, totalTravelling, count: counts.length, counts, asOf: new Date() });
+    const totalArrivals = counts.reduce((sum, item) => sum + item.arrivals, 0);
+
+    res.json({
+      ok: true,
+      totalThere,
+      totalTravelling,
+      totalArrivals,
+      arrivalWindowStart: currentWindowStart,
+      arrivalWindowEnd: currentWindowStart + 1800,
+      count: counts.length,
+      counts,
+      asOf: now
+    });
   } catch (error) {
     console.error(error);
     res.status(500).json({ error: "Could not retrieve player counts" });
@@ -1055,9 +869,17 @@ async function start() {
   await travelSales.createIndex({ playerId: 1, soldAt: -1 });
   await hospitalStatuses.createIndex({ state: 1, until: 1, updatedAt: -1 });
   await playerStatuses.createIndex({ city: 1, arrives: 1 });
+  // Keep arrival records long enough to cover the full half-hour window.
+  // Active-travel counts independently ignore reports older than 3 minutes.
+  // MongoDB cannot change a TTL value in place through createIndex, so replace it.
+  try {
+    await playerStatuses.dropIndex("updatedAt_1");
+  } catch (error) {
+    if (error.code !== 27 && error.codeName !== "IndexNotFound") throw error;
+  }
   await playerStatuses.createIndex(
     { updatedAt: 1 },
-    { expireAfterSeconds: 180 }
+    { expireAfterSeconds: 2100 }
   );
 
   app.listen(PORT, "0.0.0.0", () => {
