@@ -15,6 +15,7 @@ app.use(express.json({ limit: "100kb" }));
 let db;
 let observations;
 let playerStatuses;
+let playerRegistrations;
 let hospitalStatuses;
 let travelSales;
 
@@ -184,6 +185,16 @@ app.post("/api/access/verify", async (req, res) => {
     if (isOrgBanned(orgId)) {
       return res.status(403).json({ code: "ORG_BANNED", error: ORG_BANNED_MESSAGE });
     }
+    // Keep a permanent, key-free record of each player who successfully verifies.
+    const registrationNow = new Date();
+    await playerRegistrations.updateOne(
+      { playerId: String(playerId) },
+      {
+        $setOnInsert: { playerId: String(playerId), registeredAt: registrationNow },
+        $set: { orgId: String(orgId), lastSeenAt: registrationNow }
+      },
+      { upsert: true }
+    );
     const now = Math.floor(Date.now() / 1000);
     const token = signAccessToken({
       playerId: String(playerId),
@@ -212,6 +223,68 @@ app.post("/api/access/verify", async (req, res) => {
   }
 });
 
+
+// Private browser-readable admin statistics. Open /api/admin/stats and enter
+// username "admin" plus ADMIN_STATS_SECRET when the browser prompts for credentials.
+app.get("/api/admin/stats", async (req, res) => {
+  const secret = String(process.env.ADMIN_STATS_SECRET || "");
+  if (secret.length < 24) {
+    return res.status(503).json({ ok: false, error: "ADMIN_STATS_SECRET is not configured (minimum 24 characters)" });
+  }
+
+  const header = String(req.headers.authorization || "");
+  const match = header.match(/^Basic\s+([A-Za-z0-9+/=]+)$/i);
+  let username = "";
+  let suppliedSecret = "";
+  if (match) {
+    try {
+      const decoded = Buffer.from(match[1], "base64").toString("utf8");
+      const separator = decoded.indexOf(":");
+      if (separator >= 0) {
+        username = decoded.slice(0, separator);
+        suppliedSecret = decoded.slice(separator + 1);
+      }
+    } catch { /* Treat malformed credentials as unauthorised. */ }
+  }
+  const supplied = Buffer.from(suppliedSecret);
+  const expected = Buffer.from(secret);
+  const valid = username === "admin" && supplied.length === expected.length &&
+    crypto.timingSafeEqual(supplied, expected);
+  if (!valid) {
+    res.set("WWW-Authenticate", 'Basic realm="Flock Price Tracker Admin", charset="UTF-8"');
+    return res.status(401).json({ ok: false, error: "Admin authentication required" });
+  }
+
+  try {
+    const now = new Date();
+    const nowSeconds = Math.floor(now.getTime() / 1000);
+    const activeSince = new Date(now.getTime() - 3 * 60 * 1000);
+    const [totalRegistered, currentlyTravelling, reportingRecently] = await Promise.all([
+      playerRegistrations.countDocuments({}),
+      playerStatuses.countDocuments({
+        state: { $in: ["outbound", "inbound"] },
+        arrives: { $gt: nowSeconds },
+        departed: { $lte: nowSeconds },
+        updatedAt: { $gte: activeSince }
+      }),
+      playerStatuses.countDocuments({ updatedAt: { $gte: activeSince } })
+    ]);
+
+    res.set("Cache-Control", "no-store");
+    res.json({
+      ok: true,
+      totalRegistered,
+      currentlyTravelling,
+      notCurrentlyTravelling: Math.max(0, totalRegistered - currentlyTravelling),
+      reportingRecently,
+      activeReportWindowSeconds: 180,
+      asOf: now
+    });
+  } catch (error) {
+    console.error("Admin statistics retrieval failed:", error);
+    res.status(500).json({ ok: false, error: "Could not retrieve admin statistics" });
+  }
+});
 
 // Reject old clients from shared tracker endpoints. The version endpoint and
 // access verification route are intentionally declared above this middleware.
@@ -607,7 +680,17 @@ app.post("/api/player-status", async (req, res) => {
     if (!travelling) {
       update.$unset = { city: "", travelCity: "", state: "", departed: "", arrives: "" };
     }
+    const reportTime = new Date();
     await playerStatuses.updateOne({ playerId }, update, { upsert: true });
+    // Preserve registration independently of the short-lived travel-status record.
+    await playerRegistrations.updateOne(
+      { playerId },
+      {
+        $setOnInsert: { playerId, registeredAt: reportTime },
+        $set: { lastSeenAt: reportTime }
+      },
+      { upsert: true }
+    );
     res.json({ ok: true, travelling, destination, lastLocation: lastLocation || null });
   } catch (error) {
     console.error(error);
@@ -899,6 +982,7 @@ async function start() {
   db = client.db(process.env.DB_NAME || "stature");
   observations = db.collection("price_observations");
   playerStatuses = db.collection("player_statuses");
+  playerRegistrations = db.collection("player_registrations");
   hospitalStatuses = db.collection("hospital_statuses");
   travelSales = db.collection("travel_sales");
 
@@ -911,6 +995,19 @@ async function start() {
   await observations.createIndex({ itemName: 1, observedAt: -1 });
 
   await playerStatuses.createIndex({ playerId: 1 }, { unique: true });
+  await playerRegistrations.createIndex({ playerId: 1 }, { unique: true });
+  await playerRegistrations.createIndex({ registeredAt: 1 });
+  // Backfill players still present in the existing status collection on first deployment.
+  // Players who have already aged out of that collection cannot be reconstructed historically.
+  for await (const status of playerStatuses.find({}, { projection: { playerId: 1 } })) {
+    if (status.playerId == null) continue;
+    const playerId = String(status.playerId);
+    await playerRegistrations.updateOne(
+      { playerId },
+      { $setOnInsert: { playerId, registeredAt: new Date() } },
+      { upsert: true }
+    );
+  }
   await hospitalStatuses.createIndex({ playerId: 1 }, { unique: true });
   await travelSales.createIndex({ playerId: 1, sourceKey: 1 }, { unique: true });
   await travelSales.createIndex({ playerId: 1, soldAt: -1 });
