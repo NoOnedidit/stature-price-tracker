@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         The Flock's Price Tracker
 // @namespace    stature-price-tracker
-// @version      2.7.0
+// @version      2.7.3
 // @updateURL    https://raw.githubusercontent.com/NoOnedidit/stature-price-tracker/refs/heads/main/the-flocks-price-tracker.user.js
 // @downloadURL  https://raw.githubusercontent.com/NoOnedidit/stature-price-tracker/refs/heads/main/the-flocks-price-tracker.user.js
 // @description  Trading overview, player-isolated local data, daily purchase allowances, realised travel profit, and latest-scan flip calculations and draggable compact window
@@ -18,7 +18,7 @@
     'use strict';
 
     const API = 'https://stature-price-tracker.onrender.com';
-    const SCRIPT_VERSION = '2.7.0';
+    const SCRIPT_VERSION = '2.7.3';
     const UPDATE_URL = 'https://github.com/NoOnedidit/stature-price-tracker/blob/main/the-flocks-price-tracker.user.js';
     const REFRESH_INTERVAL = 15 * 60 * 1000;
     const PLAYER_REPORT_INTERVAL = 60000;
@@ -479,6 +479,23 @@
             updatePlayerRegistrationDisplay();
         }
         return result;
+    }
+
+    // Re-verify an already-saved local key once every 24 hours. This backfills
+    // permanent backend registration for existing script users without asking
+    // them to re-enter their key. The key is sent only to the existing HTTPS
+    // /api/access/verify endpoint; it is never sent to the player-status route.
+    async function syncSavedApiKeyRegistration() {
+        const apiKey = GM_getValue('flock_stature_api_key', null);
+        if (!apiKey) return false;
+
+        const lastSync = Number(GM_getValue('flock_registration_sync_at', 0)) || 0;
+        const syncInterval = 24 * 60 * 60 * 1000;
+        if (lastSync > 0 && Date.now() - lastSync < syncInterval) return false;
+
+        await verifyPriceAccess(apiKey);
+        GM_setValue('flock_registration_sync_at', Date.now());
+        return true;
     }
 
     async function ensurePriceAccess(force = false) {
@@ -1663,8 +1680,10 @@
         header.style.cursor = 'move';
 
         header.addEventListener('pointerdown', event => {
-            const minimized = panel.classList.contains('st-minimized');
-            if (!minimized && event.target.closest('button')) return;
+            // Never start a drag from a button. In the minimized state,
+            // pointer capture on the header can retarget the click away from
+            // the + restore button and prevent its click handler from firing.
+            if (event.target.closest('button')) return;
             if (event.button !== 0) return;
 
             const rect = panel.getBoundingClientRect();
@@ -1796,6 +1815,10 @@
             if (tab === 'settings') updatePlayerRegistrationDisplay();
             if (tab === 'locations') {
                 updatePlayerRegistrationDisplay();
+                // Always fetch the newest shared observations when Best Flips
+                // is opened. This supplements (but does not replace) the
+                // 15-minute background refresh and the manual refresh button.
+                refreshPrices(false);
                 renderLocations();
                 refreshPlayerCounts();
             }
@@ -2027,7 +2050,12 @@
                 .filter(price => getRemainingDailyAllowance(location.name, displayItemName(price)) !== 0)
                 .map(price => ({ price, best: bestOtherSale(price) }))
                 .filter(entry => entry.best && Number(entry.best.sellPrice) > Number(entry.price.buyPrice))
-                .filter(entry => getBuyQuantity(location.name, displayItemName(entry.price), entry.price.buyPrice) !== 0)
+                // Keep profitable flips visible when the player's cargo hold is full.
+                // Daily allowance checks above still exclude items that cannot be bought today.
+                .filter(entry => {
+                    const quantity = getBuyQuantity(location.name, displayItemName(entry.price), entry.price.buyPrice);
+                    return quantity !== 0 || getCargoCapacity()?.free === 0;
+                })
                 .sort((a, b) => {
                     const profitA = Number(a.best.sellPrice) - Number(a.price.buyPrice);
                     const profitB = Number(b.best.sellPrice) - Number(b.price.buyPrice);
@@ -2119,7 +2147,9 @@
                     const totalProfit = quantity * (Number(best.sellPrice) - Number(price.buyPrice));
                     const calc = document.createElement('div');
                     calc.className = 'st-location-updated';
-                    calc.textContent = `Can buy ${quantity} · Cost ${formatPrice(totalCost)} · Potential profit ${totalProfit >= 0 ? '+' : ''}${formatPrice(totalProfit)}`;
+                    calc.textContent = quantity === 0 && getCargoCapacity()?.free === 0
+                        ? `Cargo full · 0 free · Potential profit ${formatPrice(Number(best.sellPrice) - Number(price.buyPrice))} / item`
+                        : `Can buy ${quantity} · Cost ${formatPrice(totalCost)} · Potential profit ${totalProfit >= 0 ? '+' : ''}${formatPrice(totalProfit)}`;
                     row.appendChild(calc);
                 }
 
@@ -2437,7 +2467,7 @@
             Number.isFinite(Number(price.buyPrice)) &&
             Number(price.buyPrice) > 0 &&
             getRemainingDailyAllowance(currentLocation.name, displayItemName(price)) !== 0 &&
-            getBuyQuantity(currentLocation.name, displayItemName(price), price.buyPrice) > 0
+            (getBuyQuantity(currentLocation.name, displayItemName(price), price.buyPrice) > 0 || getCargoCapacity()?.free === 0)
         );
         const opportunities = buyable.map(item => {
             const itemKey = normaliseItemName(displayItemName(item));
@@ -2451,13 +2481,14 @@
             const best = candidates.find(candidate => Number(candidate.sellPrice) > Number(item.buyPrice));
             if (!best) return null;
             const quantity = getBuyQuantity(currentLocation.name, displayItemName(item), item.buyPrice);
-            if (quantity === null || quantity <= 0) return null;
+            const cargoFull = getCargoCapacity()?.free === 0;
+            if (quantity === null || (quantity <= 0 && !cargoFull)) return null;
             const totalCost = quantity * Number(item.buyPrice);
             const potentialProfit = quantity * (Number(best.sellPrice) - Number(item.buyPrice));
             return { item, best, quantity, totalCost, potentialProfit };
         }).filter(Boolean).sort((a, b) => b.potentialProfit - a.potentialProfit);
 
-        count.textContent = `${opportunities.length} purchasable profitable item(s)`;
+        count.textContent = `${opportunities.length} profitable item(s)`;
         container.innerHTML = '';
 
         const cargo = getCargoCapacity();
@@ -2491,7 +2522,9 @@
 
             const cost = document.createElement('div');
             cost.className = 'st-opportunity-detail';
-            cost.textContent = `Buy cost to fill cargo (${quantity}): ${formatPrice(totalCost)}`;
+            cost.textContent = quantity === 0 && getCargoCapacity()?.free === 0
+                ? 'Cargo full · 0 free · Buy cost will be calculated when space is available'
+                : `Buy cost to fill cargo (${quantity}): ${formatPrice(totalCost)}`;
 
             const sell = document.createElement('div');
             sell.className = 'st-opportunity-detail';
@@ -2500,7 +2533,9 @@
             const profit = document.createElement('div');
             profit.className = potentialProfit >= 0 ? 'st-profit' : 'st-loss';
             profit.style.fontSize = '12px';
-            profit.textContent = `Potential profit: ${potentialProfit >= 0 ? '+' : ''}${formatPrice(potentialProfit)}`;
+            profit.textContent = quantity === 0 && getCargoCapacity()?.free === 0
+                ? `Potential profit per item: +${formatPrice(Number(best.sellPrice) - Number(item.buyPrice))}`
+                : `Potential profit: ${potentialProfit >= 0 ? '+' : ''}${formatPrice(potentialProfit)}`;
 
             const updated = document.createElement('div');
             updated.className = 'st-search-time';
@@ -2576,17 +2611,19 @@
     // START TRACKER
     // --------------------------------------------------
 
-    function start() {
+    async function start() {
         createPanel();
         updatePlayerRegistrationDisplay();
 
         if (GM_getValue('flock_stature_api_key', null)) {
-            ensurePriceAccess().then(() => {
+            try {
+                await syncSavedApiKeyRegistration();
+                await ensurePriceAccess();
                 playerActivityMessage('STATURE API key verified. Shared Price Tracker access is active.', 'success');
-            }).catch(error => {
+            } catch (error) {
                 playerActivityMessage(error.message || 'Price Tracker access verification failed.', 'error');
                 setStatus(error.message || 'Price Tracker access verification failed.', 'error');
-            });
+            }
         } else {
             playerActivityMessage('Register a STATURE API key to unlock the Price Tracker.', 'normal');
             setStatus('Register a STATURE API key in Settings to use shared prices.', 'error');
