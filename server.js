@@ -1,5 +1,5 @@
-// The Flock's Price Tracker — backend v2.6.3
-// Includes clock-aligned half-hour player arrival counts.
+// The Flock's Price Tracker — backend v2.7.0
+// Adds minimum supported userscript version enforcement and update metadata.
 
 const express = require("express");
 const cors = require("cors");
@@ -130,6 +130,35 @@ async function requirePriceAccess(req, res, next) {
   }
 }
 
+// Version policy. Set MIN_SCRIPT_VERSION in Render to raise the enforcement floor
+// without changing the source. Keep LATEST_SCRIPT_VERSION aligned with releases.
+const LATEST_SCRIPT_VERSION = process.env.LATEST_SCRIPT_VERSION || "2.7.0";
+const MIN_SCRIPT_VERSION = process.env.MIN_SCRIPT_VERSION || "2.7.0";
+const SCRIPT_UPDATE_URL = "https://github.com/NoOnedidit/stature-price-tracker/blob/main/the-flocks-price-tracker.user.js";
+
+function compareVersions(a, b) {
+  const left = String(a || "0").split(".").map(v => parseInt(v, 10) || 0);
+  const right = String(b || "0").split(".").map(v => parseInt(v, 10) || 0);
+  for (let i = 0; i < Math.max(left.length, right.length); i++) {
+    const x = left[i] || 0;
+    const y = right[i] || 0;
+    if (x !== y) return x < y ? -1 : 1;
+  }
+  return 0;
+}
+
+// This endpoint must remain available to old clients so they can be told
+// which version is required. It intentionally does not require a version header.
+app.get("/api/version", (req, res) => {
+  res.set("Cache-Control", "no-store");
+  res.json({
+    ok: true,
+    latestVersion: LATEST_SCRIPT_VERSION,
+    minimumVersion: MIN_SCRIPT_VERSION,
+    updateUrl: SCRIPT_UPDATE_URL
+  });
+});
+
 // Verify the user's key with STATURE. The raw key is never written to MongoDB or logs.
 app.post("/api/access/verify", async (req, res) => {
   try {
@@ -181,6 +210,24 @@ app.post("/api/access/verify", async (req, res) => {
       error: `STATURE verification failed: ${error.message}`
     });
   }
+});
+
+
+// Reject old clients from shared tracker endpoints. The version endpoint and
+// access verification route are intentionally declared above this middleware.
+app.use("/api", (req, res, next) => {
+  const clientVersion = String(req.headers["x-flock-version"] || "").trim();
+  if (!clientVersion || compareVersions(clientVersion, MIN_SCRIPT_VERSION) < 0) {
+    return res.status(426).json({
+      ok: false,
+      code: "UPDATE_REQUIRED",
+      error: `The Flock's Price Tracker ${MIN_SCRIPT_VERSION} or newer is required.`,
+      minimumVersion: MIN_SCRIPT_VERSION,
+      latestVersion: LATEST_SCRIPT_VERSION,
+      updateUrl: SCRIPT_UPDATE_URL
+    });
+  }
+  next();
 });
 
 app.get("/", (req, res) => {
