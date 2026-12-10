@@ -1,5 +1,5 @@
-// The Flock's Price Tracker — backend v2.7.0
-// Adds minimum supported userscript version enforcement and update metadata.
+// The Flock's Price Tracker — backend v2.7.2
+// Adds registered player IDs to the protected admin statistics endpoint.
 
 const express = require("express");
 const cors = require("cors");
@@ -259,7 +259,7 @@ app.get("/api/admin/stats", async (req, res) => {
     const now = new Date();
     const nowSeconds = Math.floor(now.getTime() / 1000);
     const activeSince = new Date(now.getTime() - 3 * 60 * 1000);
-    const [totalRegistered, currentlyTravelling, reportingRecently] = await Promise.all([
+    const [totalRegistered, currentlyTravelling, reportingRecently, registeredPlayers] = await Promise.all([
       playerRegistrations.countDocuments({}),
       playerStatuses.countDocuments({
         state: { $in: ["outbound", "inbound"] },
@@ -267,7 +267,10 @@ app.get("/api/admin/stats", async (req, res) => {
         departed: { $lte: nowSeconds },
         updatedAt: { $gte: activeSince }
       }),
-      playerStatuses.countDocuments({ updatedAt: { $gte: activeSince } })
+      playerStatuses.countDocuments({ updatedAt: { $gte: activeSince } }),
+      playerRegistrations.find({}, { projection: { _id: 0, playerId: 1 } })
+        .sort({ registeredAt: 1, playerId: 1 })
+        .toArray()
     ]);
 
     res.set("Cache-Control", "no-store");
@@ -277,6 +280,7 @@ app.get("/api/admin/stats", async (req, res) => {
       currentlyTravelling,
       notCurrentlyTravelling: Math.max(0, totalRegistered - currentlyTravelling),
       reportingRecently,
+      players: registeredPlayers,
       activeReportWindowSeconds: 180,
       asOf: now
     });
