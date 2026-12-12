@@ -1,4 +1,4 @@
-// The Flock's Price Tracker — backend v2.7.2
+// The Flock's Price Tracker — backend v2.7.3
 // Adds registered player IDs to the protected admin statistics endpoint.
 
 const express = require("express");
@@ -133,8 +133,8 @@ async function requirePriceAccess(req, res, next) {
 
 // Version policy. Set MIN_SCRIPT_VERSION in Render to raise the enforcement floor
 // without changing the source. Keep LATEST_SCRIPT_VERSION aligned with releases.
-const LATEST_SCRIPT_VERSION = process.env.LATEST_SCRIPT_VERSION || "2.7.0";
-const MIN_SCRIPT_VERSION = process.env.MIN_SCRIPT_VERSION || "2.7.0";
+const LATEST_SCRIPT_VERSION = process.env.LATEST_SCRIPT_VERSION || "2.7.3";
+const MIN_SCRIPT_VERSION = process.env.MIN_SCRIPT_VERSION || "2.7.3";
 const SCRIPT_UPDATE_URL = "https://github.com/NoOnedidit/stature-price-tracker/blob/main/the-flocks-price-tracker.user.js";
 
 function compareVersions(a, b) {
@@ -583,7 +583,53 @@ app.post("/api/travel-sales", requirePriceAccess, async (req, res) => {
   }
 });
 
-// Return confirmed realised profit and unmatched sale proceeds separately.
+// Store customs seizures reported by the visible Trade Log. These are
+// confirmed losses and are deduplicated by playerId + sourceKey.
+app.post("/api/travel-losses", requirePriceAccess, async (req, res) => {
+  try {
+    const incoming = req.body?.losses;
+    if (!Array.isArray(incoming) || incoming.length < 1 || incoming.length > 100) {
+      return res.status(400).json({ error: "Send between 1 and 100 travel losses" });
+    }
+    const playerId = String(req.priceUser.playerId);
+    let saved = 0;
+
+    for (const loss of incoming) {
+      const sourceKey = String(loss?.sourceKey || "").trim();
+      const eventTime = Number(loss?.eventTime);
+      const amount = Number(loss?.loss);
+      const eventAt = new Date(eventTime * 1000);
+      const quantity = Number(loss?.quantity);
+      const itemName = String(loss?.itemName || "").trim();
+      if (!/^[a-f0-9]{8,64}$/i.test(sourceKey) ||
+          !Number.isInteger(eventTime) || !Number.isFinite(amount) || amount <= 0 ||
+          !Number.isInteger(quantity) || quantity < 1 || quantity > 100000 ||
+          !itemName || Number.isNaN(eventAt.getTime()) ||
+          eventAt.getTime() > Date.now() + 5 * 60000 ||
+          eventAt.getTime() < Date.now() - 10 * 86400000) continue;
+
+      const document = {
+        playerId, sourceKey, status: "loss", eventType: "customs_seizure",
+        itemName: itemName.slice(0, 100), quantity, loss: Math.round(amount),
+        proceeds: 0, profit: -Math.round(amount), soldAt: eventAt,
+        transactionTime: eventTime, sourceVersion: 4, createdAt: new Date()
+      };
+      const result = await travelSales.updateOne(
+        { playerId, sourceKey },
+        { $setOnInsert: document },
+        { upsert: true }
+      );
+      if (result.upsertedCount) saved++;
+    }
+    res.json({ ok: true, received: incoming.length, saved });
+  } catch (error) {
+    console.error("Travel loss save failed:", error);
+    res.status(500).json({ error: "Could not save travel losses" });
+  }
+});
+
+// Return confirmed realised profit (including recorded losses) and unmatched
+// sale proceeds separately.
 app.get("/api/travel-profit", requirePriceAccess, async (req, res) => {
   try {
     const dateKey = date => new Date(date).toISOString().slice(0, 10);
@@ -596,19 +642,22 @@ app.get("/api/travel-profit", requirePriceAccess, async (req, res) => {
     const since = new Date(Date.now() - 4 * 86400000);
     const rows = await travelSales.find({
       playerId: String(req.priceUser.playerId),
-      sourceVersion: { $in: [2, 3] },
+      sourceVersion: { $in: [2, 3, 4] },
       soldAt: { $gte: since }
     }).sort({ soldAt: 1 }).toArray();
 
     const days = keys.map(key => {
       const dayRows = rows.filter(row => dateKey(new Date(row.soldAt)) === key);
-      const confirmed = dayRows.filter(row => row.sourceVersion === 2 || row.status === "matched");
+      const confirmed = dayRows.filter(row => row.sourceVersion === 2 || row.status === "matched" || row.status === "loss");
       const pending = dayRows.filter(row => row.status === "pending");
+      const losses = dayRows.filter(row => row.status === "loss");
       return {
         date: key,
         profit: confirmed.reduce((sum, row) => sum + Number(row.profit || 0), 0),
-        sales: confirmed.length,
+        sales: confirmed.filter(row => row.status !== "loss").length,
         proceeds: confirmed.reduce((sum, row) => sum + Number(row.proceeds || 0), 0),
+        losses: losses.reduce((sum, row) => sum + Number(row.loss || 0), 0),
+        lossEvents: losses.length,
         pendingSales: pending.length,
         pendingProceeds: pending.reduce((sum, row) => sum + Number(row.proceeds || 0), 0)
       };
@@ -618,6 +667,8 @@ app.get("/api/travel-profit", requirePriceAccess, async (req, res) => {
       totalProfit: days.reduce((sum, day) => sum + day.profit, 0),
       totalSales: days.reduce((sum, day) => sum + day.sales, 0),
       totalProceeds: days.reduce((sum, day) => sum + day.proceeds, 0),
+      totalLosses: days.reduce((sum, day) => sum + day.losses, 0),
+      lossEvents: days.reduce((sum, day) => sum + day.lossEvents, 0),
       pendingSales: days.reduce((sum, day) => sum + day.pendingSales, 0),
       pendingProceeds: days.reduce((sum, day) => sum + day.pendingProceeds, 0),
       asOf: new Date()
