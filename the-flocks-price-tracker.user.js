@@ -1,11 +1,11 @@
 // ==UserScript==
 // @name         The Flock's Price Tracker
 // @namespace    stature-price-tracker
-// @version      2.7.3
+// @version      2.7.13
 // @updateURL    https://raw.githubusercontent.com/NoOnedidit/stature-price-tracker/refs/heads/main/the-flocks-price-tracker.user.js
 // @downloadURL  https://raw.githubusercontent.com/NoOnedidit/stature-price-tracker/refs/heads/main/the-flocks-price-tracker.user.js
-// @description  Trading overview, player-isolated local data, daily purchase allowances, realised travel profit, and latest-scan flip calculations and draggable compact window
-// @match        https://playstature.com/travel.php*
+// @description  Price Tracker with automatic Flock Veterinary Aid hospital monitoring
+// @match        https://playstature.com/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -18,10 +18,11 @@
     'use strict';
 
     const API = 'https://stature-price-tracker.onrender.com';
-    const SCRIPT_VERSION = '2.7.3';
+    const SCRIPT_VERSION = '2.7.13';
     const UPDATE_URL = 'https://github.com/NoOnedidit/stature-price-tracker/blob/main/the-flocks-price-tracker.user.js';
     const REFRESH_INTERVAL = 15 * 60 * 1000;
     const PLAYER_REPORT_INTERVAL = 60000;
+    const HOSPITAL_CHECK_INTERVAL = 60000;
     const LAST_SCAN_KEY = 'flock_last_scan_v1';
     const ALLOWANCE_SNAPSHOT_KEY = 'flock_allowance_snapshot_v2';
     const STATURE_API = 'https://playstature.com/api/v1/';
@@ -56,6 +57,8 @@
     let priceAccessToken = GM_getValue('flock_price_access_token', null);
     let priceAccessExpiresAt = Number(GM_getValue('flock_price_access_expires_at', 0)) || 0;
     let priceAccessPromise = null;
+    let hospitalCheckInProgress = false;
+    let hospitalCheckIntervalId = null;
 
     // --------------------------------------------------
     // HELPERS
@@ -476,26 +479,10 @@
             GM_setValue('flock_price_access_token', priceAccessToken);
             GM_setValue('flock_price_access_expires_at', priceAccessExpiresAt);
             GM_setValue('flock_stature_player_id', String(result.playerId));
+            if (result.orgId != null) GM_setValue('flock_stature_org_id', String(result.orgId));
             updatePlayerRegistrationDisplay();
         }
         return result;
-    }
-
-    // Re-verify an already-saved local key once every 24 hours. This backfills
-    // permanent backend registration for existing script users without asking
-    // them to re-enter their key. The key is sent only to the existing HTTPS
-    // /api/access/verify endpoint; it is never sent to the player-status route.
-    async function syncSavedApiKeyRegistration() {
-        const apiKey = GM_getValue('flock_stature_api_key', null);
-        if (!apiKey) return false;
-
-        const lastSync = Number(GM_getValue('flock_registration_sync_at', 0)) || 0;
-        const syncInterval = 24 * 60 * 60 * 1000;
-        if (lastSync > 0 && Date.now() - lastSync < syncInterval) return false;
-
-        await verifyPriceAccess(apiKey);
-        GM_setValue('flock_registration_sync_at', Date.now());
-        return true;
     }
 
     async function ensurePriceAccess(force = false) {
@@ -639,6 +626,7 @@
             GM_setValue('flock_price_access_token', priceAccessToken);
             GM_setValue('flock_price_access_expires_at', priceAccessExpiresAt);
             GM_setValue('flock_stature_player_id', String(result.playerId));
+            if (result.orgId != null) GM_setValue('flock_stature_org_id', String(result.orgId));
             input.value = '';
             const registrationForm = document.getElementById('stature-player-registration-form');
             if (registrationForm) registrationForm.dataset.editing = 'false';
@@ -648,6 +636,7 @@
                 'success'
             );
 
+            await startFlockHospitalMonitoring();
             await reportPlayerStatus();
             await refreshPlayerCounts();
             await refreshPrices(false);
@@ -697,6 +686,53 @@
             playerActivityMessage(`Status report failed: ${errorText(error)}`, 'error');
         } finally {
             playerReportInProgress = false;
+        }
+    }
+
+    // --------------------------------------------------
+    // VETERINARY AID — automatic hospital monitoring for every verified Price Tracker user.
+    // Runs while the member is online on any STATURE page. Treatability remains unknown.
+    // --------------------------------------------------
+
+    async function checkFlockHospitalStatus() {
+        if (hospitalCheckInProgress) return;
+        const apiKey = GM_getValue('flock_stature_api_key', null);
+        if (!apiKey) return;
+
+        hospitalCheckInProgress = true;
+        try {
+            const result = await statureRequest('user', 'status', apiKey);
+            const status = result?.data?.status?.status;
+            const state = String(status?.state || '').toLowerCase();
+            if (state !== 'hospital' && state !== 'okay') {
+                throw new Error(`Unsupported STATURE status: ${state || 'missing'}`);
+            }
+            const until = state === 'hospital' ? Number(status.until) : null;
+            if (state === 'hospital' && (!Number.isSafeInteger(until) || until <= 0)) {
+                throw new Error('STATURE returned hospital status without a valid release timestamp.');
+            }
+            await priceRequest('POST', '/api/hospital-status', { state, until });
+        } catch (error) {
+            console.warn('[Veterinary Aid] Hospital status check failed:', error.message || error);
+        } finally {
+            hospitalCheckInProgress = false;
+        }
+    }
+
+    async function startFlockHospitalMonitoring() {
+        const apiKey = GM_getValue('flock_stature_api_key', null);
+        if (!apiKey) return;
+        try {
+            // Force a fresh verification so the signed token and organisation are current
+            // even when the script is opened on a non-travel page.
+            await ensurePriceAccess(true);
+            await checkFlockHospitalStatus();
+            if (!hospitalCheckIntervalId) {
+                hospitalCheckIntervalId = setInterval(checkFlockHospitalStatus, HOSPITAL_CHECK_INTERVAL);
+            }
+            console.log('[Veterinary Aid] Automatic hospital monitoring active.');
+        } catch (error) {
+            console.warn('[Veterinary Aid] Could not start hospital monitoring:', error.message || error);
         }
     }
 
@@ -1096,6 +1132,20 @@
                         <div id="stature-player-registration-status" class="st-player-registration-status">Not connected</div>
                         <div id="stature-last-scan" class="st-player-updated">Never scanned · No location available</div>
                         <button type="button" id="stature-player-change-key-button" hidden>Change API Key</button>
+                        <div class="st-player-heading" style="margin-top:14px">PROFIT CALCULATOR</div>
+                        <label class="st-profit-setting" style="display:flex;align-items:center;gap:8px;margin:8px 0;cursor:pointer">
+                            <input type="checkbox" id="stature-include-cargo-profit" checked>
+                            <span>Include potential cargo profit (automatic cargo detection)</span>
+                        </label>
+                        <label class="st-profit-setting" style="display:flex;align-items:center;gap:8px;margin:8px 0;cursor:pointer">
+                            <input type="checkbox" id="stature-show-unprofitable-locations">
+                            <span>Show unprofitable locations (display potential loss)</span>
+                        </label>
+                        <div id="stature-manual-cargo-setting" hidden style="margin-top:8px">
+                            <label for="stature-manual-max-cargo" style="display:block;margin-bottom:5px">Your max cargo capacity</label>
+                            <input type="number" id="stature-manual-max-cargo" min="1" step="1" inputmode="numeric" placeholder="Enter maximum cargo" style="width:100%;box-sizing:border-box">
+                            <div class="st-player-updated">Enter your maximum cargo amount. This value is used instead of automatic cargo detection.</div>
+                        </div>
                     </div>
                 </div>
 
@@ -1788,6 +1838,38 @@
             input.focus();
         });
 
+        const includeCargoProfit = document.getElementById('stature-include-cargo-profit');
+        const manualCargoSetting = document.getElementById('stature-manual-cargo-setting');
+        const manualCargoInput = document.getElementById('stature-manual-max-cargo');
+        const showUnprofitableLocations = document.getElementById('stature-show-unprofitable-locations');
+        includeCargoProfit.checked = GM_getValue('flock_include_potential_cargo_profit', true) !== false;
+        showUnprofitableLocations.checked = GM_getValue('flock_show_unprofitable_locations', false) === true;
+        manualCargoInput.value = GM_getValue('flock_manual_max_cargo', '') || '';
+        const updateCargoSettingVisibility = () => {
+            manualCargoSetting.hidden = includeCargoProfit.checked;
+        };
+        const refreshCargoDependentViews = () => {
+            renderPrices();
+            renderLocations();
+        };
+        updateCargoSettingVisibility();
+        includeCargoProfit.addEventListener('change', () => {
+            GM_setValue('flock_include_potential_cargo_profit', includeCargoProfit.checked);
+            updateCargoSettingVisibility();
+            refreshCargoDependentViews();
+        });
+        manualCargoInput.addEventListener('input', () => {
+            const value = manualCargoInput.value.trim();
+            GM_setValue('flock_manual_max_cargo', value);
+            refreshCargoDependentViews();
+        });
+        showUnprofitableLocations.addEventListener('change', () => {
+            GM_setValue('flock_show_unprofitable_locations', showUnprofitableLocations.checked);
+            const locations = document.getElementById('stature-locations-wrap');
+            if (locations) delete locations.dataset.priceSignature;
+            renderLocations();
+        });
+
         const itemSearchInput = document.getElementById('stature-item-search');
 
         // Keep browser/password-manager autofill away from the item search field.
@@ -1987,7 +2069,9 @@
                 sellPrice: price.sellPrice,
                 observedAt: observationTime(price)
             })),
-            allowance: getAllowanceSnapshot()
+            allowance: getAllowanceSnapshot(),
+            cargo: getCargoCapacity(),
+            showUnprofitable: GM_getValue('flock_show_unprofitable_locations', false) === true
         });
 
         if (container.dataset.priceSignature === signature) {
@@ -2041,27 +2125,33 @@
                 .sort((a, b) => Number(b.sellPrice) - Number(a.sellPrice))[0] || null;
         }
 
-        // Build actual opportunities first. Locations with no currently
-        // purchasable, profitable items are omitted instead of showing empty groups.
+        // Profitable opportunities are always shown. Loss-making locations are
+        // included only when the user enables the setting; for those locations,
+        // the best flip is the one with the smallest potential loss.
+        const showUnprofitable = GM_getValue('flock_show_unprofitable_locations', false) === true;
         const opportunitiesByLocation = [];
         for (const location of byLocation.values()) {
-            const opportunities = location.prices
+            const candidates = location.prices
                 .filter(price => price.buyPrice != null && Number(price.buyPrice) > 0)
                 .filter(price => getRemainingDailyAllowance(location.name, displayItemName(price)) !== 0)
                 .map(price => ({ price, best: bestOtherSale(price) }))
-                .filter(entry => entry.best && Number(entry.best.sellPrice) > Number(entry.price.buyPrice))
-                // Keep profitable flips visible when the player's cargo hold is full.
-                // Daily allowance checks above still exclude items that cannot be bought today.
+                .filter(entry => entry.best && Number.isFinite(Number(entry.best.sellPrice)))
                 .filter(entry => {
                     const quantity = getBuyQuantity(location.name, displayItemName(entry.price), entry.price.buyPrice);
                     return quantity !== 0 || getCargoCapacity()?.free === 0;
-                })
-                .sort((a, b) => {
-                    const profitA = Number(a.best.sellPrice) - Number(a.price.buyPrice);
-                    const profitB = Number(b.best.sellPrice) - Number(b.price.buyPrice);
-                    return profitB - profitA || displayItemName(a.price).localeCompare(displayItemName(b.price));
                 });
-            if (opportunities.length) opportunitiesByLocation.push({ ...location, opportunities });
+            const profitable = candidates.filter(entry => Number(entry.best.sellPrice) > Number(entry.price.buyPrice));
+            const losses = candidates.filter(entry => Number(entry.best.sellPrice) < Number(entry.price.buyPrice));
+            const selected = profitable.length ? profitable : (showUnprofitable ? losses : []);
+            if (!selected.length) continue;
+            selected.sort((a, b) => {
+                const marginA = Number(a.best.sellPrice) - Number(a.price.buyPrice);
+                const marginB = Number(b.best.sellPrice) - Number(b.price.buyPrice);
+                return profitable.length
+                    ? marginB - marginA || displayItemName(a.price).localeCompare(displayItemName(b.price))
+                    : marginB - marginA || displayItemName(a.price).localeCompare(displayItemName(b.price));
+            });
+            opportunitiesByLocation.push({ ...location, opportunities: selected, isUnprofitable: profitable.length === 0 });
         }
         opportunitiesByLocation.sort((a, b) => a.name.localeCompare(b.name));
 
@@ -2100,6 +2190,42 @@
             group.dataset.expanded = String(expanded);
 
             const counts = playerCounts.find(item => playerDestinationId(item.destination) === location.id) || {};
+
+            // Always show the single strongest cargo-adjusted opportunity for
+            // this buying location, even while the location group is collapsed.
+            const rankedBest = [...location.opportunities].map(entry => {
+                const quantity = getBuyQuantity(location.name, displayItemName(entry.price), entry.price.buyPrice);
+                const perItem = Number(entry.best.sellPrice) - Number(entry.price.buyPrice);
+                const cargoState = getCargoCapacity();
+                const cargoFull = !!cargoState && !cargoState.manual && cargoState.free === 0;
+                const estimatedProfit = quantity !== null && quantity > 0
+                    ? quantity * perItem
+                    : (cargoFull ? perItem : 0);
+                return { ...entry, quantity, perItem, estimatedProfit, cargoFull };
+            }).sort((a, b) => b.estimatedProfit - a.estimatedProfit || b.perItem - a.perItem)[0];
+
+            if (rankedBest) {
+                const bestSummary = document.createElement('div');
+                bestSummary.className = 'st-location-updated';
+                bestSummary.style.padding = '5px 9px 7px';
+                bestSummary.style.fontWeight = '600';
+                const isLoss = Number(rankedBest.perItem) < 0;
+                bestSummary.style.color = isLoss ? '#ff7b72' : '#7ee787';
+                const amount = isLoss ? -rankedBest.perItem : rankedBest.perItem;
+                const totalAmount = isLoss ? -rankedBest.estimatedProfit : rankedBest.estimatedProfit;
+                const automaticCargoEnabled = GM_getValue('flock_include_potential_cargo_profit', true) !== false;
+                const cargoCapacity = getCargoCapacity();
+                const profitText = !cargoCapacity
+                    ? automaticCargoEnabled
+                        ? `${isLoss ? '−' : '+'}${formatPrice(amount)} / item · automatic cargo detection unavailable`
+                        : `${isLoss ? '−' : '+'}${formatPrice(amount)} / item · enter max cargo in Settings`
+                    : rankedBest.cargoFull
+                        ? `${isLoss ? '−' : '+'}${formatPrice(amount)} / item · cargo full`
+                        : `${isLoss ? '−' : '+'}${formatPrice(totalAmount)} potential cargo ${isLoss ? 'loss' : 'profit'}`;
+                bestSummary.textContent = `${isLoss ? 'Best loss' : 'Best profit'}: ${displayItemName(rankedBest.price)} → ${rankedBest.best.destinationName || rankedBest.best.destination} · ${profitText}`;
+                group.appendChild(bestSummary);
+            }
+
             const toggle = document.createElement('button');
             toggle.type = 'button';
             toggle.className = 'st-location-toggle';
@@ -2147,17 +2273,20 @@
                     const totalProfit = quantity * (Number(best.sellPrice) - Number(price.buyPrice));
                     const calc = document.createElement('div');
                     calc.className = 'st-location-updated';
-                    calc.textContent = quantity === 0 && getCargoCapacity()?.free === 0
-                        ? `Cargo full · 0 free · Potential profit ${formatPrice(Number(best.sellPrice) - Number(price.buyPrice))} / item`
-                        : `Can buy ${quantity} · Cost ${formatPrice(totalCost)} · Potential profit ${totalProfit >= 0 ? '+' : ''}${formatPrice(totalProfit)}`;
+                    const perItem = Number(best.sellPrice) - Number(price.buyPrice);
+                    const isLoss = perItem < 0;
+                    calc.textContent = quantity === 0 && !!getCargoCapacity() && !getCargoCapacity().manual && getCargoCapacity().free === 0
+                        ? `Cargo full · 0 free · Potential ${isLoss ? 'loss' : 'profit'} ${isLoss ? '−' : '+'}${formatPrice(Math.abs(perItem))} / item`
+                        : `Can buy ${quantity} · Cost ${formatPrice(totalCost)} · Potential ${isLoss ? 'loss' : 'profit'} ${isLoss ? '−' : '+'}${formatPrice(Math.abs(totalProfit))}`;
                     row.appendChild(calc);
                 }
 
                 const sellLine = document.createElement('div');
                 sellLine.className = 'st-location-updated';
                 const perItemProfit = Number(best.sellPrice) - Number(price.buyPrice);
-                sellLine.textContent = `Best sell: ${best.destinationName || best.destination} · ${formatPrice(best.sellPrice)} · +${formatPrice(perItemProfit)} / item`;
-                sellLine.style.color = '#7ee787';
+                const isLoss = perItemProfit < 0;
+                sellLine.textContent = `Best sell: ${best.destinationName || best.destination} · ${formatPrice(best.sellPrice)} · ${isLoss ? '−' : '+'}${formatPrice(Math.abs(perItemProfit))} / item`;
+                sellLine.style.color = isLoss ? '#ff7b72' : '#7ee787';
                 row.appendChild(sellLine);
 
                 const updated = document.createElement('span');
@@ -2239,6 +2368,55 @@
         return sales;
     }
 
+    // Customs seizures are recorded in the visible Trade Log, not in the
+    // STATURE money API. Treat the displayed loss as a realised trading loss.
+    function collectTradeLogLosses() {
+        const lines = (document.body?.innerText || '').split(/\n+/)
+            .map(line => clean(line)).filter(Boolean);
+        const losses = [];
+        const eventStart = /^(?:Sold|Bought|Customs seized|Bandits stole|Robbers took)\s+/i;
+        const lossPatterns = [
+            { regex: /^Customs seized\s+(\d+)\s*[×x]\s*(.+)$/i, eventType: 'customs_seizure' },
+            { regex: /^(?:Robbers took|Bandits stole)\s+(\d+)\s*[×x]\s*(.+)$/i, eventType: 'robber_theft' }
+        ];
+
+        for (let i = 0; i < lines.length; i++) {
+            const matched = lossPatterns.map(pattern => ({ ...pattern, match: lines[i].match(pattern.regex) })).find(entry => entry.match);
+            if (!matched) continue;
+            const seized = matched.match;
+
+            const block = [];
+            for (let j = i + 1; j < lines.length && j <= i + 7; j++) {
+                if (eventStart.test(lines[j])) break;
+                block.push(lines[j]);
+            }
+            const lossLine = block.find(line => /^lost\s+£\s*[\d,]+(?:\.\d+)?$/i.test(line));
+            const timeLabel = block.find(line =>
+                /(?:\d+\s*(?:m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)\s*ago|just now|a moment ago|yesterday)/i.test(line)
+            );
+            if (!lossLine || !timeLabel) continue;
+
+            const loss = Math.round(Number(lossLine.replace(/[^\d.]/g, '')));
+            const quantity = Number(seized[1]);
+            if (!Number.isFinite(loss) || loss <= 0 || !Number.isInteger(quantity) || quantity <= 0) continue;
+
+            const eventAt = parseRelativeSaleTime(timeLabel);
+            // Relative Trade Log labels are minute-granular. Rounding the
+            // reconstructed event time to a minute gives a stable dedupe key
+            // when the page is refreshed and the label counts down.
+            const eventMinute = Math.floor(new Date(eventAt).getTime() / 60000);
+            const itemName = clean(seized[2]);
+            const sourceKey = hashSaleKey([
+                matched.eventType + '_v1', eventMinute, normaliseItemName(itemName), quantity, loss
+            ].join('|'));
+            losses.push({
+                sourceKey, eventTime: Math.floor(new Date(eventAt).getTime() / 1000),
+                eventAt, eventType: matched.eventType, itemName, quantity, loss
+            });
+        }
+        return losses;
+    }
+
     // --------------------------------------------------
     // DAILY PURCHASE ALLOWANCES
     // --------------------------------------------------
@@ -2280,12 +2458,24 @@
         const key = purchaseAllowanceKey(today, destination, itemName);
         const snapshot = getAllowanceSnapshot();
         const observed = snapshot[key];
+        // STATURE markets allow up to 100 purchases per item per day.
+        // If this browser has not observed today's allowance yet, assume the
+        // full 100/100 remains rather than treating it as unlimited.
         return observed && observed.remaining != null && Number.isFinite(Number(observed.remaining))
             ? Math.max(0, Number(observed.remaining))
-            : null;
+            : 100;
     }
 
     function getCargoCapacity() {
+        const useAutomaticCargo = GM_getValue('flock_include_potential_cargo_profit', true) !== false;
+        if (!useAutomaticCargo) {
+            const manualMaximum = Number(GM_getValue('flock_manual_max_cargo', ''));
+            if (!Number.isFinite(manualMaximum) || manualMaximum <= 0) return null;
+            // Manual mode treats the entered maximum as the available cargo
+            // allowance for a planned trip; current hold usage is not inferred.
+            return { used: 0, total: Math.floor(manualMaximum), free: Math.floor(manualMaximum), manual: true };
+        }
+
         const text = document.body?.innerText || '';
         const patterns = [
             /(?:cargo|hold)\s*[:\-]?\s*(\d[\d,]*)\s*\/\s*(\d[\d,]*)/i,
@@ -2296,7 +2486,7 @@
             if (match) {
                 const used = Number(match[1].replace(/,/g, ''));
                 const total = Number(match[2].replace(/,/g, ''));
-                if (Number.isFinite(used) && Number.isFinite(total) && total >= used) return { used, total, free: total - used };
+                if (Number.isFinite(used) && Number.isFinite(total) && total >= used) return { used, total, free: total - used, manual: false };
             }
         }
         return null;
@@ -2306,11 +2496,11 @@
         const cargo = getCargoCapacity();
         const allowance = getRemainingDailyAllowance(destination, itemName);
         const snapshot = getAllowanceSnapshot()[purchaseAllowanceKey(new Date().toISOString().slice(0, 10), destination, itemName)];
-        const orderMaximum = snapshot?.purchaseMax == null ? Infinity : Number(snapshot.purchaseMax);
+        const orderMaximum = snapshot?.purchaseMax == null ? 100 : Number(snapshot.purchaseMax);
         if (!cargo || !Number.isFinite(Number(buyPrice)) || Number(buyPrice) <= 0) return null;
-        // An unknown allowance must not erase the cargo-cost estimate. A known
-        // zero allowance or zero order maximum still makes the item unbuyable.
-        const allowanceLimit = allowance === null ? Infinity : allowance;
+        // Unknown daily allowance/order maximum defaults to STATURE's 100/100.
+        // A known zero allowance or zero order maximum still makes the item unbuyable.
+        const allowanceLimit = allowance;
         return Math.max(0, Math.min(
             cargo.free,
             allowanceLimit,
@@ -2382,10 +2572,19 @@
         if (travelSalesSyncInProgress || !GM_getValue('flock_stature_api_key', null)) return;
         travelSalesSyncInProgress = true;
         try {
+            let changed = false;
+            const losses = collectTradeLogLosses();
+            if (losses.length) {
+                await priceRequest('POST', '/api/travel-losses', { losses });
+                changed = true;
+                await refreshTravelProfit();
+            }
             const sales = await collectApiTravelSales();
-            if (!sales.length) return;
-            await priceRequest('POST', '/api/travel-sales', { sales });
-            await refreshTravelProfit();
+            if (sales.length) {
+                await priceRequest('POST', '/api/travel-sales', { sales });
+                changed = true;
+            }
+            if (changed) await refreshTravelProfit();
         } catch (error) {
             console.warn('[Flock Tracker] Could not sync completed sales:', error.message || error);
         } finally {
@@ -2413,6 +2612,13 @@
             pending.className = 'st-opportunity-detail';
             pending.textContent = `Profit pending: ${formatPrice(Number(result.pendingProceeds) || 0)} · ${Number(result.pendingSales) || 0} unmatched sale(s)`;
             summary.append(realised, realisedValue, pending);
+            if (Number(result.totalLosses) > 0) {
+                const losses = document.createElement('div');
+                losses.className = 'st-opportunity-detail';
+                losses.textContent = `Cargo losses (customs / robberies): −${formatPrice(Number(result.totalLosses) || 0)} · ${Number(result.lossEvents) || 0} event(s)`;
+                losses.style.color = '#ff7b72';
+                summary.appendChild(losses);
+            }
             container.appendChild(summary);
             const heading = document.createElement('div');
             heading.className = 'st-section';
@@ -2481,7 +2687,8 @@
             const best = candidates.find(candidate => Number(candidate.sellPrice) > Number(item.buyPrice));
             if (!best) return null;
             const quantity = getBuyQuantity(currentLocation.name, displayItemName(item), item.buyPrice);
-            const cargoFull = getCargoCapacity()?.free === 0;
+            const cargoState = getCargoCapacity();
+                const cargoFull = !!cargoState && !cargoState.manual && cargoState.free === 0;
             if (quantity === null || (quantity <= 0 && !cargoFull)) return null;
             const totalCost = quantity * Number(item.buyPrice);
             const potentialProfit = quantity * (Number(best.sellPrice) - Number(item.buyPrice));
@@ -2495,7 +2702,7 @@
         if (cargo) {
             const cargoLine = document.createElement('div');
             cargoLine.className = 'st-no-route';
-            cargoLine.textContent = `Cargo: ${cargo.used}/${cargo.total} · ${cargo.free} free`;
+            cargoLine.textContent = cargo.manual ? `Max cargo (manual): ${cargo.total}` : `Cargo: ${cargo.used}/${cargo.total} · ${cargo.free} free`;
             container.appendChild(cargoLine);
         }
 
@@ -2522,7 +2729,7 @@
 
             const cost = document.createElement('div');
             cost.className = 'st-opportunity-detail';
-            cost.textContent = quantity === 0 && getCargoCapacity()?.free === 0
+            cost.textContent = quantity === 0 && !!getCargoCapacity() && !getCargoCapacity().manual && getCargoCapacity().free === 0
                 ? 'Cargo full · 0 free · Buy cost will be calculated when space is available'
                 : `Buy cost to fill cargo (${quantity}): ${formatPrice(totalCost)}`;
 
@@ -2533,7 +2740,7 @@
             const profit = document.createElement('div');
             profit.className = potentialProfit >= 0 ? 'st-profit' : 'st-loss';
             profit.style.fontSize = '12px';
-            profit.textContent = quantity === 0 && getCargoCapacity()?.free === 0
+            profit.textContent = quantity === 0 && !!getCargoCapacity() && !getCargoCapacity().manual && getCargoCapacity().free === 0
                 ? `Potential profit per item: +${formatPrice(Number(best.sellPrice) - Number(item.buyPrice))}`
                 : `Potential profit: ${potentialProfit >= 0 ? '+' : ''}${formatPrice(potentialProfit)}`;
 
@@ -2611,19 +2818,17 @@
     // START TRACKER
     // --------------------------------------------------
 
-    async function start() {
+    function start() {
         createPanel();
         updatePlayerRegistrationDisplay();
 
         if (GM_getValue('flock_stature_api_key', null)) {
-            try {
-                await syncSavedApiKeyRegistration();
-                await ensurePriceAccess();
+            ensurePriceAccess().then(() => {
                 playerActivityMessage('STATURE API key verified. Shared Price Tracker access is active.', 'success');
-            } catch (error) {
+            }).catch(error => {
                 playerActivityMessage(error.message || 'Price Tracker access verification failed.', 'error');
                 setStatus(error.message || 'Price Tracker access verification failed.', 'error');
-            }
+            });
         } else {
             playerActivityMessage('Register a STATURE API key to unlock the Price Tracker.', 'normal');
             setStatus('Register a STATURE API key in Settings to use shared prices.', 'error');
@@ -2650,7 +2855,9 @@
     }
 
     checkMinimumVersion().then(allowed => {
-        if (allowed) start();
+        if (!allowed) return;
+        startFlockHospitalMonitoring();
+        if (/\/travel\.php$/i.test(window.location.pathname)) start();
     });
 
 })();
