@@ -1,4 +1,4 @@
-// The Flock's Price Tracker — backend v2.7.4
+// The Flock's Price Tracker — backend v2.7.5
 // Adds registered player IDs to the protected admin statistics endpoint.
 
 const express = require("express");
