@@ -1,4 +1,4 @@
-// The Flock's Price Tracker — backend v2.7.5
+// The Flock's Price Tracker — backend v2.7.13
 // Adds registered player IDs to the protected admin statistics endpoint.
 
 const express = require("express");
@@ -17,6 +17,9 @@ let observations;
 let playerStatuses;
 let playerRegistrations;
 let hospitalStatuses;
+let veterinaryAidRegistrations;
+let veterinaryAidHistory;
+let veterinaryAidMutes;
 let travelSales;
 
 const rateLimits = new Map();
@@ -133,8 +136,8 @@ async function requirePriceAccess(req, res, next) {
 
 // Version policy. Set MIN_SCRIPT_VERSION in Render to raise the enforcement floor
 // without changing the source. Keep LATEST_SCRIPT_VERSION aligned with releases.
-const LATEST_SCRIPT_VERSION = process.env.LATEST_SCRIPT_VERSION || "2.7.4";
-const MIN_SCRIPT_VERSION = process.env.MIN_SCRIPT_VERSION || "2.7.4";
+const LATEST_SCRIPT_VERSION = process.env.LATEST_SCRIPT_VERSION || "2.7.13";
+const MIN_SCRIPT_VERSION = process.env.MIN_SCRIPT_VERSION || "2.7.13";
 const SCRIPT_UPDATE_URL = "https://github.com/NoOnedidit/stature-price-tracker/blob/main/the-flocks-price-tracker.user.js";
 
 function compareVersions(a, b) {
@@ -173,6 +176,7 @@ app.post("/api/access/verify", async (req, res) => {
     const orgInfo = await statureGet("org", "basic", apiKey);
     const playerId = keyInfo?.data?.info?.owner;
     const orgId = orgInfo?.data?.basic?.id;
+    const orgName = String(orgInfo?.data?.basic?.name || orgInfo?.data?.basic?.organisation || `Organisation ${orgId ?? "unknown"}`);
     if (playerId === undefined || playerId === null || String(playerId).trim() === "") {
       return res.status(403).json({ error: "Could not identify the player who owns this API key" });
     }
@@ -195,15 +199,25 @@ app.post("/api/access/verify", async (req, res) => {
       },
       { upsert: true }
     );
+    // Automatically enrol every successfully verified Price Tracker account.
+    await veterinaryAidRegistrations.updateOne(
+      { playerId: String(playerId) },
+      {
+        $setOnInsert: { playerId: String(playerId), registeredAt: registrationNow },
+        $set: { orgId: String(orgId), orgName, lastSeenAt: registrationNow, active: true }
+      },
+      { upsert: true }
+    );
     const now = Math.floor(Date.now() / 1000);
     const token = signAccessToken({
       playerId: String(playerId),
       orgId: String(orgId),
+      orgName,
       iat: now,
       exp: now + ACCESS_TOKEN_TTL_SECONDS,
       scope: "price-tracker"
     });
-    res.json({ ok: true, token, playerId: String(playerId), orgId: String(orgId), expiresAt: now + ACCESS_TOKEN_TTL_SECONDS });
+    res.json({ ok: true, token, playerId: String(playerId), orgId: String(orgId), organisationId: String(orgId), organisationName: orgName, expiresAt: now + ACCESS_TOKEN_TTL_SECONDS });
   } catch (error) {
     if (error.statureCode === "rate_limit_exceeded" || error.httpStatus === 429) {
       const retryAfter = Math.max(30, Number(error.retryAfter) || 60);
@@ -259,8 +273,9 @@ app.get("/api/admin/stats", async (req, res) => {
     const now = new Date();
     const nowSeconds = Math.floor(now.getTime() / 1000);
     const activeSince = new Date(now.getTime() - 3 * 60 * 1000);
-    const [totalRegistered, currentlyTravelling, reportingRecently, registeredPlayers] = await Promise.all([
+    const [totalRegistered, veterinaryAidRegistered, currentlyTravelling, reportingRecently, registeredPlayers] = await Promise.all([
       playerRegistrations.countDocuments({}),
+      veterinaryAidRegistrations.countDocuments({ active: true }),
       playerStatuses.countDocuments({
         state: { $in: ["outbound", "inbound"] },
         arrives: { $gt: nowSeconds },
@@ -277,6 +292,7 @@ app.get("/api/admin/stats", async (req, res) => {
     res.json({
       ok: true,
       totalRegistered,
+      veterinaryAidRegistered,
       currentlyTravelling,
       notCurrentlyTravelling: Math.max(0, totalRegistered - currentlyTravelling),
       reportingRecently,
@@ -288,6 +304,82 @@ app.get("/api/admin/stats", async (req, res) => {
     console.error("Admin statistics retrieval failed:", error);
     res.status(500).json({ ok: false, error: "Could not retrieve admin statistics" });
   }
+});
+
+
+function veterinaryAdminAuth(req, res) {
+  const secret = String(process.env.ADMIN_STATS_SECRET || "");
+  if (secret.length < 24) {
+    res.status(503).json({ ok: false, error: "ADMIN_STATS_SECRET is not configured (minimum 24 characters)" });
+    return false;
+  }
+  const match = String(req.headers.authorization || "").match(/^Basic\s+([A-Za-z0-9+/=]+)$/i);
+  let user = "", pass = "";
+  if (match) {
+    try {
+      const decoded = Buffer.from(match[1], "base64").toString("utf8");
+      const i = decoded.indexOf(":");
+      if (i >= 0) { user = decoded.slice(0, i); pass = decoded.slice(i + 1); }
+    } catch {}
+  }
+  const a = Buffer.from(pass), z = Buffer.from(secret);
+  if (user !== "admin" || a.length !== z.length || !crypto.timingSafeEqual(a, z)) {
+    res.set("WWW-Authenticate", 'Basic realm="Veterinary Aid Admin", charset="UTF-8"');
+    res.status(401).json({ ok: false, error: "Admin authentication required" });
+    return false;
+  }
+  return true;
+}
+
+app.get("/admin/veterinary-aid", (req, res) => {
+  res.set("Cache-Control", "no-store");
+  res.type("html").send(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Veterinary Aid Admin</title><style>
+  body{font:15px system-ui;background:#111827;color:#e5e7eb;margin:0;padding:24px}main{max-width:1100px;margin:auto}section{background:#1f2937;border:1px solid #374151;border-radius:12px;padding:16px;margin:14px 0}.member{border-top:1px solid #374151;padding:10px 0}.row{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}button{background:#374151;color:white;border:1px solid #6b7280;border-radius:7px;padding:7px 11px;cursor:pointer}small{color:#9ca3af}.hospital{color:#fca5a5}.muted{color:#fbbf24}</style></head><body><main><h1>Veterinary Aid</h1><p>All verified Price Tracker users are enrolled. Treatability is currently unknown. Mutes affect Discord only; monitoring and history continue.</p><section><div class="row"><strong id="summary">Loading…</strong><button onclick="load()">Refresh</button></div></section><div id="roster"></div><section><h2>Recent hospital history</h2><div id="history"></div></section></main><script>
+  const adminSecret=prompt('Enter ADMIN_STATS_SECRET (username: admin)');const auth='Basic '+btoa('admin:'+(adminSecret||''));
+  async function api(path,opts={}){const r=await fetch(path,{...opts,headers:{'Authorization':auth,'Content-Type':'application/json',...(opts.headers||{})}});if(!r.ok)throw new Error(r.status===401?'Admin authentication required':await r.text());return r.json()}
+  function esc(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+  async function mute(type,id,muted){await api('/api/admin/veterinary-aid/mute',{method:'POST',body:JSON.stringify({type,id,muted})});load()}
+  async function load(){try{const d=await api('/api/admin/veterinary-aid');document.getElementById('summary').textContent=d.registered+' enrolled · '+d.hospitalised+' currently hospitalised';
+  document.getElementById('roster').innerHTML=d.organisations.map(o=>'<section><div class="row"><strong>'+esc(o.orgName)+' (ID '+esc(o.orgId)+')</strong><button data-mute-org="'+esc(o.orgId)+'" data-muted="'+(!o.muted)+'">'+(o.muted?'Unmute organisation':'Mute organisation')+'</button></div>'+o.members.map(m=>'<div class="member row"><span>'+esc(m.playerId)+' · '+(m.state==='hospital'?'<b class="hospital">Hospitalised</b>':'Not hospitalised / stale')+' · Treatability: Unknown '+(m.muted?'<b class="muted"> · Muted</b>':'')+'<br><small>Last report: '+esc(m.updatedAt||'Never')+(m.until?' · Release '+new Date(m.until*1000).toLocaleString():'')+'</small></span><button data-mute-player="'+esc(m.playerId)+'" data-muted="'+(!m.muted)+'">'+(m.muted?'Unmute member':'Mute member')+'</button></div>').join('')+'</section>').join('');
+  document.querySelectorAll('[data-mute-org]').forEach(x=>x.addEventListener('click',()=>mute('organisation',x.dataset.muteOrg,x.dataset.muted==='true')));
+  document.querySelectorAll('[data-mute-player]').forEach(x=>x.addEventListener('click',()=>mute('player',x.dataset.mutePlayer,x.dataset.muted==='true')));
+  document.getElementById('history').innerHTML=d.history.map(h=>'<div class="member">'+esc(h.playerId)+' · '+esc(h.orgName)+' · '+esc(h.state)+' · Treatability: Unknown · '+esc(new Date(h.recordedAt).toLocaleString())+'</div>').join('')||'No reports yet.';
+  }catch(e){document.getElementById('summary').textContent=e.message;}} load();</script></body></html>`);
+});
+
+app.get("/api/admin/veterinary-aid", async (req, res) => {
+  if (!veterinaryAdminAuth(req, res)) return;
+  try {
+    const [registrations, statuses, mutes, history] = await Promise.all([
+      veterinaryAidRegistrations.find({ active: true }).sort({ orgName: 1, playerId: 1 }).toArray(),
+      hospitalStatuses.find({}).toArray(), veterinaryAidMutes.find({}).toArray(),
+      veterinaryAidHistory.find({}).sort({ recordedAt: -1 }).limit(100).toArray()
+    ]);
+    const statusMap = new Map(statuses.map(x => [String(x.playerId), x]));
+    const muteSet = new Set(mutes.map(x => `${x.type}:${x.id}`));
+    const groups = new Map();
+    for (const r of registrations) {
+      const orgId = String(r.orgId || "unknown");
+      if (!groups.has(orgId)) groups.set(orgId, { orgId, orgName: r.orgName || `Organisation ${orgId}`, muted: muteSet.has(`organisation:${orgId}`), members: [] });
+      const s = statusMap.get(String(r.playerId));
+      const fresh = s?.updatedAt && Date.now() - new Date(s.updatedAt).getTime() < 3 * 60 * 1000;
+      groups.get(orgId).members.push({ playerId: String(r.playerId), state: fresh && s.state === "hospital" ? "hospital" : "okay", until: s?.until || null, updatedAt: s?.updatedAt || null, muted: muteSet.has(`player:${r.playerId}`) });
+    }
+    const hospitalised = [...statusMap.values()].filter(s => s.state === "hospital" && s.updatedAt && Date.now() - new Date(s.updatedAt).getTime() < 3 * 60 * 1000).length;
+    res.set("Cache-Control", "no-store");
+    res.json({ ok: true, registered: registrations.length, hospitalised, organisations: [...groups.values()], history });
+  } catch (e) { console.error("Veterinary Aid admin read failed:", e); res.status(500).json({ error: "Could not load Veterinary Aid data" }); }
+});
+
+app.post("/api/admin/veterinary-aid/mute", async (req, res) => {
+  if (!veterinaryAdminAuth(req, res)) return;
+  const type = String(req.body?.type || ""), id = String(req.body?.id || "").trim(), muted = req.body?.muted === true;
+  if (!["organisation", "player"].includes(type) || !id || id.length > 80) return res.status(400).json({ error: "Invalid mute target" });
+  try {
+    if (muted) await veterinaryAidMutes.updateOne({ type, id }, { $set: { type, id, mutedAt: new Date() } }, { upsert: true });
+    else await veterinaryAidMutes.deleteOne({ type, id });
+    res.json({ ok: true, type, id, muted });
+  } catch (e) { console.error("Veterinary Aid mute update failed:", e); res.status(500).json({ error: "Could not update mute" }); }
 });
 
 // Reject old clients from shared tracker endpoints. The version endpoint and
@@ -583,8 +675,8 @@ app.post("/api/travel-sales", requirePriceAccess, async (req, res) => {
   }
 });
 
-// Store customs seizures reported by the visible Trade Log. These are
-// confirmed losses and are deduplicated by playerId + sourceKey.
+// Store confirmed cargo losses (customs seizures and robber thefts) reported by the visible Trade Log.
+// Losses are deduplicated by player, event type, details, and a 36-hour time window.
 app.post("/api/travel-losses", requirePriceAccess, async (req, res) => {
   try {
     const incoming = req.body?.losses;
@@ -608,6 +700,8 @@ app.post("/api/travel-losses", requirePriceAccess, async (req, res) => {
           eventAt.getTime() > Date.now() + 5 * 60000 ||
           eventAt.getTime() < Date.now() - 10 * 86400000) continue;
 
+      const eventType = String(loss?.eventType || "").trim();
+      if (!["customs_seizure", "robber_theft"].includes(eventType)) continue;
       const cleanItemName = itemName.slice(0, 100);
       // Trade Log timestamps are relative labels (for example "1h ago"),
       // so the userscript's reconstructed timestamp can move slightly on
@@ -618,7 +712,7 @@ app.post("/api/travel-losses", requirePriceAccess, async (req, res) => {
       const existingLoss = await travelSales.findOne({
         playerId,
         status: "loss",
-        eventType: "customs_seizure",
+        eventType,
         itemName: cleanItemName,
         quantity,
         loss: Math.round(amount),
@@ -630,7 +724,7 @@ app.post("/api/travel-losses", requirePriceAccess, async (req, res) => {
       if (existingLoss) continue;
 
       const document = {
-        playerId, sourceKey, status: "loss", eventType: "customs_seizure",
+        playerId, sourceKey, status: "loss", eventType,
         itemName: cleanItemName, quantity, loss: Math.round(amount),
         proceeds: 0, profit: -Math.round(amount), soldAt: eventAt,
         transactionTime: eventTime, sourceVersion: 4, createdAt: new Date()
@@ -667,18 +761,18 @@ app.get("/api/travel-profit", requirePriceAccess, async (req, res) => {
       soldAt: { $gte: since }
     }).sort({ soldAt: 1 }).toArray();
 
-    // Older v2.7.3 scans may already have stored the same seizure several
-    // times with slightly different reconstructed timestamps. Collapse those
-    // duplicates in the response as well as preventing new inserts above.
+    // Collapse duplicate customs and robber-loss rows in the response as well
+    // as preventing new inserts above; relative Trade Log timestamps can drift.
     const dedupedRows = [];
     const recentLosses = new Map();
     const duplicateWindow = 36 * 60 * 60 * 1000;
     for (const row of rows) {
-      if (row.status !== "loss" || row.eventType !== "customs_seizure") {
+      if (row.status !== "loss" || !["customs_seizure", "robber_theft"].includes(row.eventType)) {
         dedupedRows.push(row);
         continue;
       }
       const signature = [
+        String(row.eventType || ""),
         String(row.itemName || "").trim().toLowerCase(),
         Number(row.quantity || 0),
         Number(row.loss || 0)
@@ -902,7 +996,7 @@ function hospitalProfileUrl(playerId) {
   return `https://playstature.com/index.php?page=profile&id=${encodeURIComponent(playerId)}`;
 }
 
-async function sendHospitalDiscordAlert(playerId, until) {
+async function sendHospitalDiscordAlert(playerId, orgId, orgName, until) {
   const webhookUrl = process.env.DISCORD_WEBHOOK_URL;
   if (!webhookUrl) return { sent: false, reason: "webhook_not_configured" };
 
@@ -912,7 +1006,10 @@ async function sendHospitalDiscordAlert(playerId, until) {
     validRoleId ? `<@&${roleId}>` : null,
     "🚨 WeeWoo WeeWoo!",
     "[Someone's in the hospital](https://playstature.com/hospital.php)",
-    `Estimated release: <t:${until}:R>`
+    `Organisation: **${String(orgName || `Organisation ${orgId}`).replace(/[\\*_`~|]/g, "")}** (ID: ${orgId})`,
+    `Member: **${playerId}**`,
+    `Estimated release: <t:${until}:R>`,
+    "Treatability: **Unknown**"
   ].filter(Boolean).join("\n");
 
   const response = await fetch(webhookUrl, {
@@ -933,16 +1030,18 @@ async function sendHospitalDiscordAlert(playerId, until) {
   return { sent: true };
 }
 
-// Receive a participating player's own hospital state. API keys must never be sent here.
-// The client verifies that the key belongs to a member of The Flock before reporting.
-app.post("/api/hospital-status", async (req, res) => {
+// Receive hospital state from a verified Price Tracker session. Raw STATURE API keys are never sent here.
+app.post("/api/hospital-status", requirePriceAccess, async (req, res) => {
   try {
-    const playerId = String(req.body?.playerId ?? "").trim();
+    // Identity and organisation come exclusively from the signed verification token.
+    const playerId = String(req.priceUser?.playerId ?? "").trim();
+    const orgId = String(req.priceUser?.orgId ?? "").trim();
+    const orgName = String(req.priceUser?.orgName || `Organisation ${orgId}`);
     const state = String(req.body?.state ?? "").trim().toLowerCase();
     const untilValue = req.body?.until;
 
     if (!/^[a-zA-Z0-9_-]{1,80}$/.test(playerId)) {
-      return res.status(400).json({ error: "A valid playerId is required" });
+      return res.status(400).json({ error: "A valid verified player identity is required" });
     }
     if (!["hospital", "okay"].includes(state)) {
       return res.status(400).json({ error: "state must be hospital or okay" });
@@ -966,9 +1065,8 @@ app.post("/api/hospital-status", async (req, res) => {
         { playerId },
         {
           $set: {
-            playerId,
-            state: "okay",
-            until: null,
+            playerId, orgId, orgName,
+            state: "okay", until: null, treatability: "unknown",
             updatedAt: now
           },
           $unset: {
@@ -978,7 +1076,10 @@ app.post("/api/hospital-status", async (req, res) => {
         },
         { upsert: true }
       );
-      return res.json({ ok: true, state: "okay", notified: false });
+      if (wasHospital) {
+        await veterinaryAidHistory.insertOne({ playerId, orgId, orgName, state: "okay", treatability: "unknown", recordedAt: now });
+      }
+      return res.json({ ok: true, state: "okay", treatability: "unknown", notified: false });
     }
 
     const episodeStartedAt = startingEpisode
@@ -989,24 +1090,28 @@ app.post("/api/hospital-status", async (req, res) => {
       { playerId },
       {
         $set: {
-          playerId,
-          state: "hospital",
-          until,
-          episodeStartedAt,
-          updatedAt: now
+          playerId, orgId, orgName,
+          state: "hospital", until, treatability: "unknown",
+          episodeStartedAt, updatedAt: now
         },
       },
       { upsert: true }
     );
 
-    // Send only once per continuous hospital episode. If Discord is unavailable,
-    // notificationSentAt remains unset and the next client report retries it.
+    if (startingEpisode) {
+      await veterinaryAidHistory.insertOne({ playerId, orgId, orgName, state: "hospital", until, treatability: "unknown", recordedAt: now });
+    }
+
+    // Mutes suppress Discord only; monitoring and history continue normally.
     const latest = await hospitalStatuses.findOne({ playerId });
     let notified = Boolean(latest?.notificationSentAt);
 
-    if (!notified) {
+    const muted = await veterinaryAidMutes.findOne({
+      $or: [{ type: "player", id: playerId }, { type: "organisation", id: orgId }]
+    });
+    if (!notified && !muted) {
       try {
-        const result = await sendHospitalDiscordAlert(playerId, until);
+        const result = await sendHospitalDiscordAlert(playerId, orgId, orgName, until);
         if (result.sent) {
           await hospitalStatuses.updateOne(
             { playerId, state: "hospital" },
@@ -1031,6 +1136,8 @@ app.post("/api/hospital-status", async (req, res) => {
       state: "hospital",
       until,
       notified,
+      muted: Boolean(muted),
+      treatability: "unknown",
       notificationConfigured: Boolean(process.env.DISCORD_WEBHOOK_URL)
     });
   } catch (error) {
@@ -1083,6 +1190,9 @@ async function start() {
   playerStatuses = db.collection("player_statuses");
   playerRegistrations = db.collection("player_registrations");
   hospitalStatuses = db.collection("hospital_statuses");
+  veterinaryAidRegistrations = db.collection("veterinary_aid_registrations");
+  veterinaryAidHistory = db.collection("veterinary_aid_history");
+  veterinaryAidMutes = db.collection("veterinary_aid_mutes");
   travelSales = db.collection("travel_sales");
 
   await observations.createIndex({
@@ -1108,6 +1218,11 @@ async function start() {
     );
   }
   await hospitalStatuses.createIndex({ playerId: 1 }, { unique: true });
+  await veterinaryAidRegistrations.createIndex({ playerId: 1 }, { unique: true });
+  await veterinaryAidRegistrations.createIndex({ active: 1, lastSeenAt: -1 });
+  await veterinaryAidRegistrations.createIndex({ orgId: 1, playerId: 1 });
+  await veterinaryAidHistory.createIndex({ playerId: 1, recordedAt: -1 });
+  await veterinaryAidMutes.createIndex({ type: 1, id: 1 }, { unique: true });
   await travelSales.createIndex({ playerId: 1, sourceKey: 1 }, { unique: true });
   await travelSales.createIndex({ playerId: 1, status: 1, eventType: 1, itemName: 1, quantity: 1, loss: 1, soldAt: 1 });
   await travelSales.createIndex({ playerId: 1, soldAt: -1 });
