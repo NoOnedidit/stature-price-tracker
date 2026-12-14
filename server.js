@@ -1,5 +1,5 @@
-// The Flock's Price Tracker — backend v2.7.13
-// Adds registered player IDs to the protected admin statistics endpoint.
+// The Flock's Price Tracker — backend v2.7.14
+// Adds cached STATURE profile names to Veterinary Aid Discord alerts and suppresses link previews.
 
 const express = require("express");
 const cors = require("cors");
@@ -996,10 +996,104 @@ function hospitalProfileUrl(playerId) {
   return `https://playstature.com/index.php?page=profile&id=${encodeURIComponent(playerId)}`;
 }
 
+const PLAYER_NAME_CACHE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+const PLAYER_PROFILE_FETCH_TIMEOUT_MS = 8000;
+const PLAYER_NAME_SELECTOR = "body > div.profile-shell > aside > div.bps-profile > strong";
+
+function decodeProfileHtmlText(value) {
+  const named = {
+    amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " "
+  };
+  return String(value || "")
+    .replace(/<[^>]*>/g, " ")
+    .replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (whole, entity) => {
+      if (entity[0] === "#") {
+        const hex = entity[1]?.toLowerCase() === "x";
+        const number = Number.parseInt(entity.slice(hex ? 2 : 1), hex ? 16 : 10);
+        return Number.isFinite(number) ? String.fromCodePoint(number) : "";
+      }
+      return named[entity.toLowerCase()] ?? whole;
+    })
+    .replace(/[\u0000-\u001f\u007f]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 80);
+}
+
+function extractStaturePlayerName(html) {
+  // Match the exact hierarchy supplied from STATURE's profile page, rather
+  // than the first <strong> element (there are several elsewhere on profiles).
+  const selectorMatch = String(html || "").match(
+    /<body\b[^>]*>\s*<div\b(?=[^>]*\bclass\s*=\s*["'][^"']*\bprofile-shell\b[^"']*["'])[^>]*>\s*<aside\b[^>]*>\s*<div\b(?=[^>]*\bclass\s*=\s*["'][^"']*\bbps-profile\b[^"']*["'])[^>]*>\s*<strong\b[^>]*>([\s\S]*?)<\/strong>/i
+  );
+  if (!selectorMatch) return null;
+  const name = decodeProfileHtmlText(selectorMatch[1]);
+  return name || null;
+}
+
+async function getVerifiedPlayerName(playerId) {
+  const id = String(playerId);
+  let lastKnownName = null;
+  try {
+    const registration = await playerRegistrations.findOne(
+      { playerId: id },
+      { projection: { _id: 0, playerName: 1, playerNameFetchedAt: 1 } }
+    );
+    const cachedName = String(registration?.playerName || "").trim();
+    lastKnownName = cachedName || null;
+    const fetchedAt = registration?.playerNameFetchedAt
+      ? new Date(registration.playerNameFetchedAt).getTime()
+      : 0;
+    if (cachedName && Number.isFinite(fetchedAt) && Date.now() - fetchedAt < PLAYER_NAME_CACHE_MAX_AGE_MS) {
+      return cachedName;
+    }
+
+    const response = await fetch(hospitalProfileUrl(id), {
+      method: "GET",
+      redirect: "follow",
+      headers: {
+        Accept: "text/html,application/xhtml+xml",
+        "User-Agent": "Mozilla/5.0 (compatible; FlockPriceTracker/2.7.14)"
+      },
+      signal: AbortSignal.timeout(PLAYER_PROFILE_FETCH_TIMEOUT_MS)
+    });
+    if (!response.ok) {
+      throw new Error(`STATURE profile returned HTTP ${response.status}`);
+    }
+    const contentType = String(response.headers.get("content-type") || "").toLowerCase();
+    if (contentType && !contentType.includes("text/html") && !contentType.includes("application/xhtml+xml")) {
+      throw new Error(`Unexpected STATURE profile content type: ${contentType}`);
+    }
+
+    const html = await response.text();
+    const playerName = extractStaturePlayerName(html);
+    if (!playerName) throw new Error(`Could not find player name using selector: ${PLAYER_NAME_SELECTOR}`);
+
+    await playerRegistrations.updateOne(
+      { playerId: id },
+      {
+        $setOnInsert: { playerId: id, registeredAt: new Date() },
+        $set: { playerName, playerNameFetchedAt: new Date() }
+      },
+      { upsert: true }
+    );
+    return playerName;
+  } catch (error) {
+    console.warn(`Could not retrieve STATURE profile name for player ${id}:`, error.message);
+    // Keep alerts working even if STATURE blocks or changes its profile page.
+    // If a cached name exists but is stale, continue using it until refresh succeeds.
+    return lastKnownName;
+  }
+}
+
 async function sendHospitalDiscordAlert(playerId, orgId, orgName, until) {
   const webhookUrl = process.env.DISCORD_WEBHOOK_URL;
   if (!webhookUrl) return { sent: false, reason: "webhook_not_configured" };
 
+  const playerName = await getVerifiedPlayerName(playerId);
+  const safePlayerName = playerName
+    ? playerName.replace(/[\\*_`~|]/g, "")
+    : null;
   const roleId = String(process.env.DISCORD_ROLE_ID || "").trim();
   const validRoleId = /^\d{17,20}$/.test(roleId);
   const message = [
@@ -1007,7 +1101,7 @@ async function sendHospitalDiscordAlert(playerId, orgId, orgName, until) {
     "🚨 WeeWoo WeeWoo!",
     "[Someone's in the hospital](https://playstature.com/hospital.php)",
     `Organisation: **${String(orgName || `Organisation ${orgId}`).replace(/[\\*_`~|]/g, "")}** (ID: ${orgId})`,
-    `Member: **${playerId}**`,
+    `Member: **${safePlayerName ? `${safePlayerName} (ID: ${playerId})` : playerId}**`,
     `Estimated release: <t:${until}:R>`,
     "Treatability: **Unknown**"
   ].filter(Boolean).join("\n");
@@ -1017,6 +1111,7 @@ async function sendHospitalDiscordAlert(playerId, orgId, orgName, until) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       content: message,
+      flags: 4,
       allowed_mentions: validRoleId
         ? { parse: [], roles: [roleId] }
         : { parse: [] }
@@ -1027,7 +1122,7 @@ async function sendHospitalDiscordAlert(playerId, orgId, orgName, until) {
     const detail = await response.text().catch(() => "");
     throw new Error(`Discord webhook returned HTTP ${response.status}${detail ? `: ${detail.slice(0, 200)}` : ""}`);
   }
-  return { sent: true };
+  return { sent: true, playerName: safePlayerName };
 }
 
 // Receive hospital state from a verified Price Tracker session. Raw STATURE API keys are never sent here.
