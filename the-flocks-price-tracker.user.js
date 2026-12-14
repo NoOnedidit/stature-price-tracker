@@ -4,7 +4,7 @@
 // @version      2.7.13
 // @updateURL    https://raw.githubusercontent.com/NoOnedidit/stature-price-tracker/refs/heads/main/the-flocks-price-tracker.user.js
 // @downloadURL  https://raw.githubusercontent.com/NoOnedidit/stature-price-tracker/refs/heads/main/the-flocks-price-tracker.user.js
-// @description  Price Tracker with automatic Flock Veterinary Aid hospital monitoring
+// @description  Price Tracker
 // @match        https://playstature.com/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
