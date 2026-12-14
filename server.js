@@ -1,4 +1,4 @@
-// The Flock's Price Tracker — backend v2.7.3
+// The Flock's Price Tracker — backend v2.7.4
 // Adds registered player IDs to the protected admin statistics endpoint.
 
 const express = require("express");
@@ -133,8 +133,8 @@ async function requirePriceAccess(req, res, next) {
 
 // Version policy. Set MIN_SCRIPT_VERSION in Render to raise the enforcement floor
 // without changing the source. Keep LATEST_SCRIPT_VERSION aligned with releases.
-const LATEST_SCRIPT_VERSION = process.env.LATEST_SCRIPT_VERSION || "2.7.3";
-const MIN_SCRIPT_VERSION = process.env.MIN_SCRIPT_VERSION || "2.7.3";
+const LATEST_SCRIPT_VERSION = process.env.LATEST_SCRIPT_VERSION || "2.7.4";
+const MIN_SCRIPT_VERSION = process.env.MIN_SCRIPT_VERSION || "2.7.4";
 const SCRIPT_UPDATE_URL = "https://github.com/NoOnedidit/stature-price-tracker/blob/main/the-flocks-price-tracker.user.js";
 
 function compareVersions(a, b) {
@@ -608,9 +608,30 @@ app.post("/api/travel-losses", requirePriceAccess, async (req, res) => {
           eventAt.getTime() > Date.now() + 5 * 60000 ||
           eventAt.getTime() < Date.now() - 10 * 86400000) continue;
 
+      const cleanItemName = itemName.slice(0, 100);
+      // Trade Log timestamps are relative labels (for example "1h ago"),
+      // so the userscript's reconstructed timestamp can move slightly on
+      // every scan. sourceKey alone is therefore not a reliable dedupe key.
+      // Match the event details and a 36-hour time window before inserting.
+      // This also catches duplicate rows already created by earlier scans.
+      const duplicateWindow = 36 * 60 * 60 * 1000;
+      const existingLoss = await travelSales.findOne({
+        playerId,
+        status: "loss",
+        eventType: "customs_seizure",
+        itemName: cleanItemName,
+        quantity,
+        loss: Math.round(amount),
+        soldAt: {
+          $gte: new Date(eventAt.getTime() - duplicateWindow),
+          $lte: new Date(eventAt.getTime() + duplicateWindow)
+        }
+      });
+      if (existingLoss) continue;
+
       const document = {
         playerId, sourceKey, status: "loss", eventType: "customs_seizure",
-        itemName: itemName.slice(0, 100), quantity, loss: Math.round(amount),
+        itemName: cleanItemName, quantity, loss: Math.round(amount),
         proceeds: 0, profit: -Math.round(amount), soldAt: eventAt,
         transactionTime: eventTime, sourceVersion: 4, createdAt: new Date()
       };
@@ -646,8 +667,31 @@ app.get("/api/travel-profit", requirePriceAccess, async (req, res) => {
       soldAt: { $gte: since }
     }).sort({ soldAt: 1 }).toArray();
 
+    // Older v2.7.3 scans may already have stored the same seizure several
+    // times with slightly different reconstructed timestamps. Collapse those
+    // duplicates in the response as well as preventing new inserts above.
+    const dedupedRows = [];
+    const recentLosses = new Map();
+    const duplicateWindow = 36 * 60 * 60 * 1000;
+    for (const row of rows) {
+      if (row.status !== "loss" || row.eventType !== "customs_seizure") {
+        dedupedRows.push(row);
+        continue;
+      }
+      const signature = [
+        String(row.itemName || "").trim().toLowerCase(),
+        Number(row.quantity || 0),
+        Number(row.loss || 0)
+      ].join("|");
+      const timestamp = new Date(row.soldAt).getTime();
+      const previous = recentLosses.get(signature);
+      if (previous !== undefined && timestamp - previous <= duplicateWindow) continue;
+      recentLosses.set(signature, timestamp);
+      dedupedRows.push(row);
+    }
+
     const days = keys.map(key => {
-      const dayRows = rows.filter(row => dateKey(new Date(row.soldAt)) === key);
+      const dayRows = dedupedRows.filter(row => dateKey(new Date(row.soldAt)) === key);
       const confirmed = dayRows.filter(row => row.sourceVersion === 2 || row.status === "matched" || row.status === "loss");
       const pending = dayRows.filter(row => row.status === "pending");
       const losses = dayRows.filter(row => row.status === "loss");
@@ -1065,6 +1109,7 @@ async function start() {
   }
   await hospitalStatuses.createIndex({ playerId: 1 }, { unique: true });
   await travelSales.createIndex({ playerId: 1, sourceKey: 1 }, { unique: true });
+  await travelSales.createIndex({ playerId: 1, status: 1, eventType: 1, itemName: 1, quantity: 1, loss: 1, soldAt: 1 });
   await travelSales.createIndex({ playerId: 1, soldAt: -1 });
   await hospitalStatuses.createIndex({ state: 1, until: 1, updatedAt: -1 });
   await playerStatuses.createIndex({ city: 1, arrives: 1 });
