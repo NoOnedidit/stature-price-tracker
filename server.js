@@ -154,7 +154,7 @@ async function requirePriceAccess(req, res, next) {
 // without changing the source. Keep LATEST_SCRIPT_VERSION aligned with releases.
 const LATEST_SCRIPT_VERSION = process.env.LATEST_SCRIPT_VERSION || "2.7.13";
 const MIN_SCRIPT_VERSION = process.env.MIN_SCRIPT_VERSION || "2.7.13";
-const SCRIPT_UPDATE_URL = "https://github.com/NoOnedidit/stature-price-tracker/blob/main/the-flocks-price-tracker.user.js";
+const SCRIPT_UPDATE_URL = "https://greasyfork.org/scripts/608256";
 
 function compareVersions(a, b) {
   const left = String(a || "0").split(".").map(v => parseInt(v, 10) || 0);
