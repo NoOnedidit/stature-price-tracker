@@ -444,9 +444,12 @@ app.post("/api/admin/veterinary-aid/mute", async (req, res) => {
   } catch (e) { console.error("Veterinary Aid mute update failed:", e); res.status(500).json({ error: "Could not update mute" }); }
 });
 
-// Reject old clients from shared tracker endpoints. The version endpoint and
-// access verification route are intentionally declared above this middleware.
+// Reject old clients from shared tracker endpoints. The private admin service
+// endpoints are exempt from the userscript version header because they are
+// called server-to-server by the authenticated Flock Clock admin panel.
+// They remain protected by PRICE_TRACKER_ADMIN_SECRET in each route handler.
 app.use("/api", (req, res, next) => {
+  if (req.path === "/internal/admin/price-access") return next();
   const clientVersion = String(req.headers["x-flock-version"] || "").trim();
   if (!clientVersion || compareVersions(clientVersion, MIN_SCRIPT_VERSION) < 0) {
     return res.status(426).json({
