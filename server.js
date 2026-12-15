@@ -21,6 +21,7 @@ let veterinaryAidRegistrations;
 let veterinaryAidHistory;
 let veterinaryAidMutes;
 let travelSales;
+let priceAccessOverrides;
 
 const rateLimits = new Map();
 
@@ -50,13 +51,45 @@ function parseIdSet(value) {
   return new Set(String(value || "").split(",").map(v => v.trim()).filter(Boolean));
 }
 
-function isPlayerBanned(playerId) {
+function envPlayerBanned(playerId) {
   return parseIdSet(process.env.BAN_PLAYER_IDS).has(String(playerId));
 }
 
-function isOrgBanned(orgId) {
+function envOrgBanned(orgId) {
   const bannedOrgs = parseIdSet(process.env.BAN_ORG_IDS === undefined ? "23" : process.env.BAN_ORG_IDS);
   return bannedOrgs.has(String(orgId));
+}
+
+async function getPriceAccessOverride(type, id) {
+  if (!priceAccessOverrides) return null;
+  const row = await priceAccessOverrides.findOne({ type, id: String(id) });
+  if (!row) return null;
+  if (row.mode === "temporary" && (!row.expiresAt || new Date(row.expiresAt).getTime() <= Date.now())) {
+    await priceAccessOverrides.deleteOne({ _id: row._id });
+    return null;
+  }
+  return row;
+}
+
+async function isPlayerBanned(playerId) {
+  const override = await getPriceAccessOverride("player", playerId);
+  if (override?.mode === "permanent" || override?.mode === "temporary") return false;
+  if (override?.mode === "banned") return true;
+  return envPlayerBanned(playerId);
+}
+
+async function isOrgBanned(orgId) {
+  const override = await getPriceAccessOverride("organisation", orgId);
+  if (override?.mode === "permanent" || override?.mode === "temporary") return false;
+  if (override?.mode === "banned") return true;
+  return envOrgBanned(orgId);
+}
+
+function priceTrackerAdminAuthorized(req) {
+  const secret = String(process.env.PRICE_TRACKER_ADMIN_SECRET || "");
+  const supplied = String(req.headers["x-price-tracker-admin-secret"] || "");
+  if (secret.length < 32 || supplied.length !== secret.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(supplied), Buffer.from(secret));
 }
 
 const ORG_BANNED_MESSAGE = "This organisation is banned from the price tracker, please reach out to your leader to find out more.";
@@ -136,10 +169,10 @@ async function requirePriceAccess(req, res, next) {
     const token = header.startsWith("Bearer ") ? header.slice(7) : "";
     const claims = verifyAccessToken(token);
     if (!claims) return res.status(401).json({ error: "Price Tracker access token missing or expired. Re-register your STATURE API key." });
-    if (isPlayerBanned(claims.playerId)) {
+    if (await isPlayerBanned(claims.playerId)) {
       return res.status(403).json({ code: "PLAYER_BANNED", error: PLAYER_BANNED_MESSAGE });
     }
-    if (isOrgBanned(claims.orgId)) {
+    if (await isOrgBanned(claims.orgId)) {
       return res.status(403).json({ code: "ORG_BANNED", error: ORG_BANNED_MESSAGE });
     }
     req.priceUser = claims;
@@ -199,10 +232,10 @@ app.post("/api/access/verify", async (req, res) => {
     if (orgId === undefined || orgId === null || String(orgId).trim() === "") {
       return res.status(403).json({ error: "Could not verify your organisation. Ensure your key has org:basic permission." });
     }
-    if (isPlayerBanned(playerId)) {
+    if (await isPlayerBanned(playerId)) {
       return res.status(403).json({ code: "PLAYER_BANNED", error: PLAYER_BANNED_MESSAGE });
     }
-    if (isOrgBanned(orgId)) {
+    if (await isOrgBanned(orgId)) {
       return res.status(403).json({ code: "ORG_BANNED", error: ORG_BANNED_MESSAGE });
     }
     // Keep a permanent, key-free record of each player who successfully verifies.
@@ -1311,6 +1344,67 @@ app.get("/api/hospital-status", async (req, res) => {
   }
 });
 
+
+// Server-to-server access management, called only by the authenticated Flock Clock admin panel.
+app.get("/api/internal/admin/price-access", async (req, res) => {
+  if (!priceTrackerAdminAuthorized(req)) return res.status(401).json({ ok: false, error: "Admin service authentication failed" });
+  try {
+    const [players, overrides] = await Promise.all([
+      playerRegistrations.find({}, { projection: { _id: 0, playerId: 1, orgId: 1, registeredAt: 1, lastSeenAt: 1 } }).sort({ lastSeenAt: -1 }).toArray(),
+      priceAccessOverrides.find({}).toArray()
+    ]);
+    const orgMap = new Map();
+    for (const p of players) {
+      const id = String(p.orgId || "unknown");
+      if (!orgMap.has(id)) orgMap.set(id, { orgId: id, playerCount: 0, lastSeenAt: null, registeredAt: null });
+      const o = orgMap.get(id); o.playerCount++;
+      if (p.lastSeenAt && (!o.lastSeenAt || new Date(p.lastSeenAt) > new Date(o.lastSeenAt))) o.lastSeenAt = p.lastSeenAt;
+      if (p.registeredAt && (!o.registeredAt || new Date(p.registeredAt) < new Date(o.registeredAt))) o.registeredAt = p.registeredAt;
+    }
+    const activeOverrides = overrides.filter(x => x.mode !== "temporary" || (x.expiresAt && new Date(x.expiresAt).getTime() > Date.now()));
+    const overrideMap = new Map(activeOverrides.map(x => [`${x.type}:${x.id}`, x]));
+    const rowsFor = (type, rows) => rows.map(row => {
+      const id = String(type === "player" ? row.playerId : row.orgId);
+      const override = overrideMap.get(`${type}:${id}`);
+      const envBanned = type === "player" ? envPlayerBanned(id) : envOrgBanned(id);
+      const mode = override?.mode || (envBanned ? "banned" : "default");
+      return { ...row, id, type, mode, source: override ? "admin" : (envBanned ? "environment" : "default"), expiresAt: override?.expiresAt || null, note: override?.note || null };
+    });
+    res.set("Cache-Control", "no-store");
+    res.json({ ok: true, players: rowsFor("player", players), organisations: rowsFor("organisation", [...orgMap.values()]) });
+  } catch (error) {
+    console.error("Price Tracker admin list failed:", error.message);
+    res.status(500).json({ ok: false, error: "Could not load Price Tracker access records" });
+  }
+});
+
+app.post("/api/internal/admin/price-access", async (req, res) => {
+  if (!priceTrackerAdminAuthorized(req)) return res.status(401).json({ ok: false, error: "Admin service authentication failed" });
+  try {
+    const type = String(req.body?.type || "");
+    const id = String(req.body?.id || "").trim();
+    const mode = String(req.body?.mode || "");
+    const note = String(req.body?.note || "").trim().slice(0, 200);
+    if (!["player", "organisation"].includes(type) || !/^\d{1,20}$/.test(id)) return res.status(400).json({ ok: false, error: "Choose a valid player or organisation ID" });
+    if (!["banned", "temporary", "permanent", "default"].includes(mode)) return res.status(400).json({ ok: false, error: "Invalid access mode" });
+    if (mode === "default") {
+      await priceAccessOverrides.deleteOne({ type, id });
+      return res.json({ ok: true, type, id, mode: "default" });
+    }
+    let expiresAt = null;
+    if (mode === "temporary") {
+      const hours = Number(req.body?.durationHours);
+      if (!Number.isFinite(hours) || hours < 1 || hours > 8760) return res.status(400).json({ ok: false, error: "Temporary access must be between 1 and 8760 hours" });
+      expiresAt = new Date(Date.now() + hours * 3600000);
+    }
+    await priceAccessOverrides.updateOne({ type, id }, { $set: { type, id, mode, expiresAt, note, updatedAt: new Date() } }, { upsert: true });
+    res.json({ ok: true, type, id, mode, expiresAt });
+  } catch (error) {
+    console.error("Price Tracker admin update failed:", error.message);
+    res.status(500).json({ ok: false, error: "Could not update Price Tracker access" });
+  }
+});
+
 async function start() {
   tokenSecret();
   const uri = process.env.MONGODB_URI;
@@ -1328,6 +1422,7 @@ async function start() {
   veterinaryAidHistory = db.collection("veterinary_aid_history");
   veterinaryAidMutes = db.collection("veterinary_aid_mutes");
   travelSales = db.collection("travel_sales");
+  priceAccessOverrides = db.collection("price_access_overrides");
 
   await observations.createIndex({
     destination: 1,
@@ -1340,6 +1435,7 @@ async function start() {
   await playerStatuses.createIndex({ playerId: 1 }, { unique: true });
   await playerRegistrations.createIndex({ playerId: 1 }, { unique: true });
   await playerRegistrations.createIndex({ registeredAt: 1 });
+  await priceAccessOverrides.createIndex({ type: 1, id: 1 }, { unique: true });
   // Backfill players still present in the existing status collection on first deployment.
   // Players who have already aged out of that collection cannot be reconstructed historically.
   for await (const status of playerStatuses.find({}, { projection: { playerId: 1 } })) {
