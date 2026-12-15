@@ -1,4 +1,4 @@
-// The Flock's Price Tracker — backend v2.7.14
+// The Flock's Price Tracker — backend v2.7.15
 // Adds cached STATURE profile names to Veterinary Aid Discord alerts and suppresses link previews.
 
 const express = require("express");
@@ -113,6 +113,22 @@ async function statureGet(route, selections, apiKey) {
   return result;
 }
 
+// Forward verified Price Tracker identity/status to the central Flock Clock Veterinary Aid service.
+async function forwardVeterinaryAid(path, payload) {
+  const base = String(process.env.VETERINARY_AID_CENTRAL_URL || "https://flock-clock-backend.onrender.com").replace(/\/$/, "");
+  const secret = String(process.env.VETERINARY_AID_SYNC_SECRET || "");
+  if (secret.length < 32) throw new Error("VETERINARY_AID_SYNC_SECRET is not configured (minimum 32 characters)");
+  const response = await fetch(`${base}${path}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Veterinary-Aid-Secret": secret },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(12000)
+  });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok || result.ok === false) throw new Error(result.error || `Central Veterinary Aid returned HTTP ${response.status}`);
+  return result;
+}
+
 // A Price Tracker token is short-lived and scoped to the verified player/org.
 async function requirePriceAccess(req, res, next) {
   try {
@@ -208,6 +224,15 @@ app.post("/api/access/verify", async (req, res) => {
       },
       { upsert: true }
     );
+    try {
+      await forwardVeterinaryAid("/api/internal/veterinary-aid/register", {
+        playerId: String(playerId), orgId: String(orgId), orgName,
+        source: "price-tracker"
+      });
+    } catch (syncError) {
+      // Keep Price Tracker verification available if the central VA service is temporarily offline.
+      console.error("Central Veterinary Aid registration sync failed:", syncError.message);
+    }
     const now = Math.floor(Date.now() / 1000);
     const token = signAccessToken({
       playerId: String(playerId),
@@ -332,6 +357,10 @@ function veterinaryAdminAuth(req, res) {
 }
 
 app.get("/admin/veterinary-aid", (req, res) => {
+  if (String(process.env.VETERINARY_AID_SYNC_SECRET || "").length >= 32) {
+    const central = String(process.env.VETERINARY_AID_CENTRAL_URL || "https://flock-clock-backend.onrender.com").replace(/\/$/, "");
+    return res.redirect(302, `${central}/admin/veterinary-aid`);
+  }
   res.set("Cache-Control", "no-store");
   res.type("html").send(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Veterinary Aid Admin</title><style>
   body{font:15px system-ui;background:#111827;color:#e5e7eb;margin:0;padding:24px}main{max-width:1100px;margin:auto}section{background:#1f2937;border:1px solid #374151;border-radius:12px;padding:16px;margin:14px 0}.member{border-top:1px solid #374151;padding:10px 0}.row{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}button{background:#374151;color:white;border:1px solid #6b7280;border-radius:7px;padding:7px 11px;cursor:pointer}small{color:#9ca3af}.hospital{color:#fca5a5}.muted{color:#fbbf24}</style></head><body><main><h1>Veterinary Aid</h1><p>All verified Price Tracker users are enrolled. Treatability is currently unknown. Mutes affect Discord only; monitoring and history continue.</p><section><div class="row"><strong id="summary">Loading…</strong><button onclick="load()">Refresh</button></div></section><div id="roster"></div><section><h2>Recent hospital history</h2><div id="history"></div></section></main><script>
@@ -1150,6 +1179,16 @@ app.post("/api/hospital-status", requirePriceAccess, async (req, res) => {
       }
     }
 
+    try {
+      await forwardVeterinaryAid("/api/internal/veterinary-aid/report", {
+        playerId, orgId, orgName, state, until,
+        source: "price-tracker"
+      });
+    } catch (syncError) {
+      // Local reporting remains available during central outages; the next status poll retries.
+      console.error("Central Veterinary Aid hospital report sync failed:", syncError.message);
+    }
+
     const now = new Date();
     const existing = await hospitalStatuses.findOne({ playerId });
     const wasHospital = existing?.state === "hospital";
@@ -1204,7 +1243,7 @@ app.post("/api/hospital-status", requirePriceAccess, async (req, res) => {
     const muted = await veterinaryAidMutes.findOne({
       $or: [{ type: "player", id: playerId }, { type: "organisation", id: orgId }]
     });
-    if (!notified && !muted) {
+    if (!notified && !muted && String(process.env.VETERINARY_AID_SYNC_SECRET || "").length < 32) {
       try {
         const result = await sendHospitalDiscordAlert(playerId, orgId, orgName, until);
         if (result.sent) {
