@@ -1,5 +1,5 @@
-// The Flock's Price Tracker — backend v2.7.15
-// Adds cached STATURE profile names to Veterinary Aid Discord alerts and suppresses link previews.
+// The Flock's Price Tracker — backend v2.7.16
+// Populates cached STATURE usernames in registration and admin panels.
 
 const express = require("express");
 const cors = require("cors");
@@ -257,6 +257,11 @@ app.post("/api/access/verify", async (req, res) => {
       },
       { upsert: true }
     );
+    // Fetch the verified profile name without delaying API-key verification.
+    // The helper caches successful names for 30 days and preserves stale names on failures.
+    void getVerifiedPlayerName(playerId).catch(error => {
+      console.warn(`Player-name lookup failed for ${playerId}:`, error.message);
+    });
     try {
       await forwardVeterinaryAid("/api/internal/veterinary-aid/register", {
         playerId: String(playerId), orgId: String(orgId), orgName,
@@ -341,7 +346,7 @@ app.get("/api/admin/stats", async (req, res) => {
         updatedAt: { $gte: activeSince }
       }),
       playerStatuses.countDocuments({ updatedAt: { $gte: activeSince } }),
-      playerRegistrations.find({}, { projection: { _id: 0, playerId: 1 } })
+      playerRegistrations.find({}, { projection: { _id: 0, playerId: 1, playerName: 1, orgId: 1, registeredAt: 1, lastSeenAt: 1 } })
         .sort({ registeredAt: 1, playerId: 1 })
         .toArray()
     ]);
@@ -402,21 +407,23 @@ app.get("/admin/veterinary-aid", (req, res) => {
   function esc(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
   async function mute(type,id,muted){await api('/api/admin/veterinary-aid/mute',{method:'POST',body:JSON.stringify({type,id,muted})});load()}
   async function load(){try{const d=await api('/api/admin/veterinary-aid');document.getElementById('summary').textContent=d.registered+' enrolled · '+d.hospitalised+' currently hospitalised';
-  document.getElementById('roster').innerHTML=d.organisations.map(o=>'<section><div class="row"><strong>'+esc(o.orgName)+' (ID '+esc(o.orgId)+')</strong><button data-mute-org="'+esc(o.orgId)+'" data-muted="'+(!o.muted)+'">'+(o.muted?'Unmute organisation':'Mute organisation')+'</button></div>'+o.members.map(m=>'<div class="member row"><span>'+esc(m.playerId)+' · '+(m.state==='hospital'?'<b class="hospital">Hospitalised</b>':'Not hospitalised / stale')+' · Treatability: Unknown '+(m.muted?'<b class="muted"> · Muted</b>':'')+'<br><small>Last report: '+esc(m.updatedAt||'Never')+(m.until?' · Release '+new Date(m.until*1000).toLocaleString():'')+'</small></span><button data-mute-player="'+esc(m.playerId)+'" data-muted="'+(!m.muted)+'">'+(m.muted?'Unmute member':'Mute member')+'</button></div>').join('')+'</section>').join('');
+  document.getElementById('roster').innerHTML=d.organisations.map(o=>'<section><div class="row"><strong>'+esc(o.orgName)+' (ID '+esc(o.orgId)+')</strong><button data-mute-org="'+esc(o.orgId)+'" data-muted="'+(!o.muted)+'">'+(o.muted?'Unmute organisation':'Mute organisation')+'</button></div>'+o.members.map(m=>'<div class="member row"><span><b>'+esc(m.playerName||('Player '+m.playerId))+'</b> <small>(ID '+esc(m.playerId)+')</small> · '+(m.state==='hospital'?'<b class="hospital">Hospitalised</b>':'Not hospitalised / stale')+' · Treatability: Unknown '+(m.muted?'<b class="muted"> · Muted</b>':'')+'<br><small>Last report: '+esc(m.updatedAt||'Never')+(m.until?' · Release '+new Date(m.until*1000).toLocaleString():'')+'</small></span><button data-mute-player="'+esc(m.playerId)+'" data-muted="'+(!m.muted)+'">'+(m.muted?'Unmute member':'Mute member')+'</button></div>').join('')+'</section>').join('');
   document.querySelectorAll('[data-mute-org]').forEach(x=>x.addEventListener('click',()=>mute('organisation',x.dataset.muteOrg,x.dataset.muted==='true')));
   document.querySelectorAll('[data-mute-player]').forEach(x=>x.addEventListener('click',()=>mute('player',x.dataset.mutePlayer,x.dataset.muted==='true')));
-  document.getElementById('history').innerHTML=d.history.map(h=>'<div class="member">'+esc(h.playerId)+' · '+esc(h.orgName)+' · '+esc(h.state)+' · Treatability: Unknown · '+esc(new Date(h.recordedAt).toLocaleString())+'</div>').join('')||'No reports yet.';
+  document.getElementById('history').innerHTML=d.history.map(h=>'<div class="member"><b>'+esc(h.playerName||('Player '+h.playerId))+'</b> <small>(ID '+esc(h.playerId)+')</small> · '+esc(h.orgName)+' · '+esc(h.state)+' · Treatability: Unknown · '+esc(new Date(h.recordedAt).toLocaleString())+'</div>').join('')||'No reports yet.';
   }catch(e){document.getElementById('summary').textContent=e.message;}} load();</script></body></html>`);
 });
 
 app.get("/api/admin/veterinary-aid", async (req, res) => {
   if (!veterinaryAdminAuth(req, res)) return;
   try {
-    const [registrations, statuses, mutes, history] = await Promise.all([
+    const [registrations, statuses, mutes, history, playerRows] = await Promise.all([
       veterinaryAidRegistrations.find({ active: true }).sort({ orgName: 1, playerId: 1 }).toArray(),
       hospitalStatuses.find({}).toArray(), veterinaryAidMutes.find({}).toArray(),
-      veterinaryAidHistory.find({}).sort({ recordedAt: -1 }).limit(100).toArray()
+      veterinaryAidHistory.find({}).sort({ recordedAt: -1 }).limit(100).toArray(),
+      playerRegistrations.find({}, { projection: { _id: 0, playerId: 1, playerName: 1 } }).toArray()
     ]);
+    const nameMap = new Map(playerRows.map(p => [String(p.playerId), p.playerName || null]));
     const statusMap = new Map(statuses.map(x => [String(x.playerId), x]));
     const muteSet = new Set(mutes.map(x => `${x.type}:${x.id}`));
     const groups = new Map();
@@ -425,11 +432,12 @@ app.get("/api/admin/veterinary-aid", async (req, res) => {
       if (!groups.has(orgId)) groups.set(orgId, { orgId, orgName: r.orgName || `Organisation ${orgId}`, muted: muteSet.has(`organisation:${orgId}`), members: [] });
       const s = statusMap.get(String(r.playerId));
       const fresh = s?.updatedAt && Date.now() - new Date(s.updatedAt).getTime() < 3 * 60 * 1000;
-      groups.get(orgId).members.push({ playerId: String(r.playerId), state: fresh && s.state === "hospital" ? "hospital" : "okay", until: s?.until || null, updatedAt: s?.updatedAt || null, muted: muteSet.has(`player:${r.playerId}`) });
+      groups.get(orgId).members.push({ playerId: String(r.playerId), playerName: nameMap.get(String(r.playerId)) || r.playerName || null, state: fresh && s.state === "hospital" ? "hospital" : "okay", until: s?.until || null, updatedAt: s?.updatedAt || null, muted: muteSet.has(`player:${r.playerId}`) });
     }
     const hospitalised = [...statusMap.values()].filter(s => s.state === "hospital" && s.updatedAt && Date.now() - new Date(s.updatedAt).getTime() < 3 * 60 * 1000).length;
     res.set("Cache-Control", "no-store");
-    res.json({ ok: true, registered: registrations.length, hospitalised, organisations: [...groups.values()], history });
+    const namedHistory = history.map(h => ({ ...h, playerName: nameMap.get(String(h.playerId)) || null }));
+    res.json({ ok: true, registered: registrations.length, hospitalised, organisations: [...groups.values()], history: namedHistory });
   } catch (e) { console.error("Veterinary Aid admin read failed:", e); res.status(500).json({ error: "Could not load Veterinary Aid data" }); }
 });
 
@@ -1329,11 +1337,17 @@ app.get("/api/hospital-status", async (req, res) => {
       projection: { _id: 0, playerId: 1, until: 1, episodeStartedAt: 1, updatedAt: 1 }
     }).sort({ until: 1 }).limit(200).toArray();
 
+    const registeredNames = await playerRegistrations.find(
+      { playerId: { $in: players.map(player => String(player.playerId)) } },
+      { projection: { _id: 0, playerId: 1, playerName: 1 } }
+    ).toArray();
+    const nameMap = new Map(registeredNames.map(row => [String(row.playerId), row.playerName || null]));
     res.json({
       ok: true,
       count: players.length,
       players: players.map(player => ({
         playerId: player.playerId,
+        playerName: nameMap.get(String(player.playerId)) || null,
         until: player.until,
         detectedAt: player.episodeStartedAt,
         updatedAt: player.updatedAt,
@@ -1353,7 +1367,7 @@ app.get("/api/internal/admin/price-access", async (req, res) => {
   if (!priceTrackerAdminAuthorized(req)) return res.status(401).json({ ok: false, error: "Admin service authentication failed" });
   try {
     const [players, overrides] = await Promise.all([
-      playerRegistrations.find({}, { projection: { _id: 0, playerId: 1, orgId: 1, registeredAt: 1, lastSeenAt: 1 } }).sort({ lastSeenAt: -1 }).toArray(),
+      playerRegistrations.find({}, { projection: { _id: 0, playerId: 1, playerName: 1, orgId: 1, registeredAt: 1, lastSeenAt: 1 } }).sort({ lastSeenAt: -1 }).toArray(),
       priceAccessOverrides.find({}).toArray()
     ]);
     const orgMap = new Map();
@@ -1473,6 +1487,25 @@ async function start() {
     { updatedAt: 1 },
     { expireAfterSeconds: 2100 }
   );
+
+  // Backfill usernames for existing registrations without delaying startup.
+  // The helper uses a 30-day cache; the delay prevents a burst of profile requests.
+  setImmediate(async () => {
+    try {
+      for await (const row of playerRegistrations.find({}, { projection: { playerId: 1, playerName: 1, playerNameFetchedAt: 1 } })) {
+        if (row.playerId == null) continue;
+        const fetchedAt = row.playerNameFetchedAt ? new Date(row.playerNameFetchedAt).getTime() : 0;
+        const fresh = row.playerName && Number.isFinite(fetchedAt) && Date.now() - fetchedAt < PLAYER_NAME_CACHE_MAX_AGE_MS;
+        if (!fresh) {
+          await getVerifiedPlayerName(row.playerId);
+          await new Promise(resolve => setTimeout(resolve, 500));
+        }
+      }
+      console.log("Player username backfill completed");
+    } catch (error) {
+      console.error("Player username backfill failed:", error.message);
+    }
+  });
 
   app.listen(PORT, "0.0.0.0", () => {
     console.log(`STATURE tracker API running on port ${PORT}`);
