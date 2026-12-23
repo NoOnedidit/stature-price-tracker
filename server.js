@@ -185,7 +185,7 @@ async function requirePriceAccess(req, res, next) {
 
 // Version policy. Set MIN_SCRIPT_VERSION in Render to raise the enforcement floor
 // without changing the source. Keep LATEST_SCRIPT_VERSION aligned with releases.
-const LATEST_SCRIPT_VERSION = process.env.LATEST_SCRIPT_VERSION || "2.7.13";
+const LATEST_SCRIPT_VERSION = process.env.LATEST_SCRIPT_VERSION || "2.7.18";
 const MIN_SCRIPT_VERSION = process.env.MIN_SCRIPT_VERSION || "2.7.13";
 const SCRIPT_UPDATE_URL = "https://greasyfork.org/scripts/608256";
 
@@ -828,11 +828,48 @@ app.get("/api/travel-profit", requirePriceAccess, async (req, res) => {
       return dateKey(d);
     });
     const since = new Date(Date.now() - 4 * 86400000);
-    const rows = await travelSales.find({
-      playerId: String(req.priceUser.playerId),
+    // One recent-sales query feeds both the private player summary and the
+    // aggregate. The projection deliberately excludes sale keys and other
+    // identifying details not needed for these totals.
+    const recentRows = await travelSales.find({
       sourceVersion: { $in: [2, 3, 4] },
       soldAt: { $gte: since }
+    }, {
+      projection: {
+        playerId: 1, status: 1, eventType: 1, itemName: 1,
+        quantity: 1, loss: 1, profit: 1, proceeds: 1,
+        soldAt: 1, sourceVersion: 1
+      }
     }).sort({ soldAt: 1 }).toArray();
+    const rows = recentRows.filter(row => String(row.playerId) === String(req.priceUser.playerId));
+
+    // Aggregate confirmed realised profit across every participating player.
+    // The response contains only totals; no other player's identity or sales are exposed.
+    const communityRows = recentRows;
+
+    const communityDeduped = [];
+    const recentCommunityLosses = new Map();
+    const communityDuplicateWindow = 36 * 60 * 60 * 1000;
+    for (const row of communityRows) {
+      if (row.status !== "loss" || !["customs_seizure", "robber_theft"].includes(row.eventType)) {
+        communityDeduped.push(row);
+        continue;
+      }
+      const signature = [
+        String(row.playerId || ""), String(row.eventType || ""),
+        String(row.itemName || "").trim().toLowerCase(),
+        Number(row.quantity || 0), Number(row.loss || 0)
+      ].join("|");
+      const timestamp = new Date(row.soldAt).getTime();
+      const previous = recentCommunityLosses.get(signature);
+      if (previous !== undefined && timestamp - previous <= communityDuplicateWindow) continue;
+      recentCommunityLosses.set(signature, timestamp);
+      communityDeduped.push(row);
+    }
+    const communityTotalProfit = communityDeduped
+      .filter(row => row.sourceVersion === 2 || row.status === "matched" || row.status === "loss")
+      .filter(row => keys.includes(dateKey(new Date(row.soldAt))))
+      .reduce((sum, row) => sum + Number(row.profit || 0), 0);
 
     // Collapse duplicate customs and robber-loss rows in the response as well
     // as preventing new inserts above; relative Trade Log timestamps can drift.
@@ -882,6 +919,7 @@ app.get("/api/travel-profit", requirePriceAccess, async (req, res) => {
       lossEvents: days.reduce((sum, day) => sum + day.lossEvents, 0),
       pendingSales: days.reduce((sum, day) => sum + day.pendingSales, 0),
       pendingProceeds: days.reduce((sum, day) => sum + day.pendingProceeds, 0),
+      communityTotalProfit,
       asOf: new Date()
     });
   } catch (error) {
@@ -1473,6 +1511,7 @@ async function start() {
   await travelSales.createIndex({ playerId: 1, sourceKey: 1 }, { unique: true });
   await travelSales.createIndex({ playerId: 1, status: 1, eventType: 1, itemName: 1, quantity: 1, loss: 1, soldAt: 1 });
   await travelSales.createIndex({ playerId: 1, soldAt: -1 });
+  await travelSales.createIndex({ soldAt: -1, sourceVersion: 1 });
   await hospitalStatuses.createIndex({ state: 1, until: 1, updatedAt: -1 });
   await playerStatuses.createIndex({ city: 1, arrives: 1 });
   // Keep arrival records long enough to cover the full half-hour window.
