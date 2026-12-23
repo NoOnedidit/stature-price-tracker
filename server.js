@@ -1546,11 +1546,13 @@ async function start() {
     }
   });
 
-  app.listen(PORT, "0.0.0.0", () => {
-    console.log(`STATURE tracker API running on port ${PORT}`);
+  const HOST = process.env.HOST || "0.0.0.0";
+
+app.listen(Number(process.env.PORT || PORT), HOST, () => {
+    console.log(`STATURE tracker API running on ${HOST}:${process.env.PORT || PORT}`);
   });
 }
-
+  
 start().catch(error => {
   console.error("Startup failed:", error);
   process.exit(1);
