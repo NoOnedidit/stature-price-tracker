@@ -16,10 +16,6 @@ let db;
 let observations;
 let playerStatuses;
 let playerRegistrations;
-let hospitalStatuses;
-let veterinaryAidRegistrations;
-let veterinaryAidHistory;
-let veterinaryAidMutes;
 let travelSales;
 let priceAccessOverrides;
 
@@ -146,22 +142,6 @@ async function statureGet(route, selections, apiKey) {
   return result;
 }
 
-// Forward verified Price Tracker identity/status to the central Flock Clock Veterinary Aid service.
-async function forwardVeterinaryAid(path, payload) {
-  const base = String(process.env.VETERINARY_AID_CENTRAL_URL || "https://flock-clock-backend.onrender.com").replace(/\/$/, "");
-  const secret = String(process.env.VETERINARY_AID_SYNC_SECRET || "");
-  if (secret.length < 32) throw new Error("VETERINARY_AID_SYNC_SECRET is not configured (minimum 32 characters)");
-  const response = await fetch(`${base}${path}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "X-Veterinary-Aid-Secret": secret },
-    body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(12000)
-  });
-  const result = await response.json().catch(() => ({}));
-  if (!response.ok || result.ok === false) throw new Error(result.error || `Central Veterinary Aid returned HTTP ${response.status}`);
-  return result;
-}
-
 // A Price Tracker token is short-lived and scoped to the verified player/org.
 async function requirePriceAccess(req, res, next) {
   try {
@@ -183,7 +163,7 @@ async function requirePriceAccess(req, res, next) {
   }
 }
 
-// Version policy. Set MIN_SCRIPT_VERSION in Render to raise the enforcement floor
+// Version policy. Set MIN_SCRIPT_VERSION in the deployment environment to raise the enforcement floor
 // without changing the source. Keep LATEST_SCRIPT_VERSION aligned with releases.
 const LATEST_SCRIPT_VERSION = process.env.LATEST_SCRIPT_VERSION || "2.7.18";
 const MIN_SCRIPT_VERSION = process.env.MIN_SCRIPT_VERSION || "2.7.13";
@@ -248,29 +228,11 @@ app.post("/api/access/verify", async (req, res) => {
       },
       { upsert: true }
     );
-    // Automatically enrol every successfully verified Price Tracker account.
-    await veterinaryAidRegistrations.updateOne(
-      { playerId: String(playerId) },
-      {
-        $setOnInsert: { playerId: String(playerId), registeredAt: registrationNow },
-        $set: { orgId: String(orgId), orgName, lastSeenAt: registrationNow, active: true }
-      },
-      { upsert: true }
-    );
     // Fetch the verified profile name without delaying API-key verification.
     // The helper caches successful names for 30 days and preserves stale names on failures.
     void getVerifiedPlayerName(playerId).catch(error => {
       console.warn(`Player-name lookup failed for ${playerId}:`, error.message);
     });
-    try {
-      await forwardVeterinaryAid("/api/internal/veterinary-aid/register", {
-        playerId: String(playerId), orgId: String(orgId), orgName,
-        source: "price-tracker"
-      });
-    } catch (syncError) {
-      // Keep Price Tracker verification available if the central VA service is temporarily offline.
-      console.error("Central Veterinary Aid registration sync failed:", syncError.message);
-    }
     const now = Math.floor(Date.now() / 1000);
     const token = signAccessToken({
       playerId: String(playerId),
@@ -336,9 +298,8 @@ app.get("/api/admin/stats", async (req, res) => {
     const now = new Date();
     const nowSeconds = Math.floor(now.getTime() / 1000);
     const activeSince = new Date(now.getTime() - 3 * 60 * 1000);
-    const [totalRegistered, veterinaryAidRegistered, currentlyTravelling, reportingRecently, registeredPlayers] = await Promise.all([
+    const [totalRegistered, currentlyTravelling, reportingRecently, registeredPlayers] = await Promise.all([
       playerRegistrations.countDocuments({}),
-      veterinaryAidRegistrations.countDocuments({ active: true }),
       playerStatuses.countDocuments({
         state: { $in: ["outbound", "inbound"] },
         arrives: { $gt: nowSeconds },
@@ -355,7 +316,6 @@ app.get("/api/admin/stats", async (req, res) => {
     res.json({
       ok: true,
       totalRegistered,
-      veterinaryAidRegistered,
       currentlyTravelling,
       notCurrentlyTravelling: Math.max(0, totalRegistered - currentlyTravelling),
       reportingRecently,
@@ -370,87 +330,6 @@ app.get("/api/admin/stats", async (req, res) => {
 });
 
 
-function veterinaryAdminAuth(req, res) {
-  const secret = String(process.env.ADMIN_STATS_SECRET || "");
-  if (secret.length < 24) {
-    res.status(503).json({ ok: false, error: "ADMIN_STATS_SECRET is not configured (minimum 24 characters)" });
-    return false;
-  }
-  const match = String(req.headers.authorization || "").match(/^Basic\s+([A-Za-z0-9+/=]+)$/i);
-  let user = "", pass = "";
-  if (match) {
-    try {
-      const decoded = Buffer.from(match[1], "base64").toString("utf8");
-      const i = decoded.indexOf(":");
-      if (i >= 0) { user = decoded.slice(0, i); pass = decoded.slice(i + 1); }
-    } catch {}
-  }
-  const a = Buffer.from(pass), z = Buffer.from(secret);
-  if (user !== "admin" || a.length !== z.length || !crypto.timingSafeEqual(a, z)) {
-    res.set("WWW-Authenticate", 'Basic realm="Veterinary Aid Admin", charset="UTF-8"');
-    res.status(401).json({ ok: false, error: "Admin authentication required" });
-    return false;
-  }
-  return true;
-}
-
-app.get("/admin/veterinary-aid", (req, res) => {
-  if (String(process.env.VETERINARY_AID_SYNC_SECRET || "").length >= 32) {
-    const central = String(process.env.VETERINARY_AID_CENTRAL_URL || "https://flock-clock-backend.onrender.com").replace(/\/$/, "");
-    return res.redirect(302, `${central}/admin/veterinary-aid`);
-  }
-  res.set("Cache-Control", "no-store");
-  res.type("html").send(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Veterinary Aid Admin</title><style>
-  body{font:15px system-ui;background:#111827;color:#e5e7eb;margin:0;padding:24px}main{max-width:1100px;margin:auto}section{background:#1f2937;border:1px solid #374151;border-radius:12px;padding:16px;margin:14px 0}.member{border-top:1px solid #374151;padding:10px 0}.row{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}button{background:#374151;color:white;border:1px solid #6b7280;border-radius:7px;padding:7px 11px;cursor:pointer}small{color:#9ca3af}.hospital{color:#fca5a5}.muted{color:#fbbf24}</style></head><body><main><h1>Veterinary Aid</h1><p>All verified Price Tracker users are enrolled. Treatability is currently unknown. Mutes affect Discord only; monitoring and history continue.</p><section><div class="row"><strong id="summary">Loading…</strong><button onclick="load()">Refresh</button></div></section><div id="roster"></div><section><h2>Recent hospital history</h2><div id="history"></div></section></main><script>
-  const adminSecret=prompt('Enter ADMIN_STATS_SECRET (username: admin)');const auth='Basic '+btoa('admin:'+(adminSecret||''));
-  async function api(path,opts={}){const r=await fetch(path,{...opts,headers:{'Authorization':auth,'Content-Type':'application/json',...(opts.headers||{})}});if(!r.ok)throw new Error(r.status===401?'Admin authentication required':await r.text());return r.json()}
-  function esc(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
-  async function mute(type,id,muted){await api('/api/admin/veterinary-aid/mute',{method:'POST',body:JSON.stringify({type,id,muted})});load()}
-  async function load(){try{const d=await api('/api/admin/veterinary-aid');document.getElementById('summary').textContent=d.registered+' enrolled · '+d.hospitalised+' currently hospitalised';
-  document.getElementById('roster').innerHTML=d.organisations.map(o=>'<section><div class="row"><strong>'+esc(o.orgName)+' (ID '+esc(o.orgId)+')</strong><button data-mute-org="'+esc(o.orgId)+'" data-muted="'+(!o.muted)+'">'+(o.muted?'Unmute organisation':'Mute organisation')+'</button></div>'+o.members.map(m=>'<div class="member row"><span><b>'+esc(m.playerName||('Player '+m.playerId))+'</b> <small>(ID '+esc(m.playerId)+')</small> · '+(m.state==='hospital'?'<b class="hospital">Hospitalised</b>':'Not hospitalised / stale')+' · Treatability: Unknown '+(m.muted?'<b class="muted"> · Muted</b>':'')+'<br><small>Last report: '+esc(m.updatedAt||'Never')+(m.until?' · Release '+new Date(m.until*1000).toLocaleString():'')+'</small></span><button data-mute-player="'+esc(m.playerId)+'" data-muted="'+(!m.muted)+'">'+(m.muted?'Unmute member':'Mute member')+'</button></div>').join('')+'</section>').join('');
-  document.querySelectorAll('[data-mute-org]').forEach(x=>x.addEventListener('click',()=>mute('organisation',x.dataset.muteOrg,x.dataset.muted==='true')));
-  document.querySelectorAll('[data-mute-player]').forEach(x=>x.addEventListener('click',()=>mute('player',x.dataset.mutePlayer,x.dataset.muted==='true')));
-  document.getElementById('history').innerHTML=d.history.map(h=>'<div class="member"><b>'+esc(h.playerName||('Player '+h.playerId))+'</b> <small>(ID '+esc(h.playerId)+')</small> · '+esc(h.orgName)+' · '+esc(h.state)+' · Treatability: Unknown · '+esc(new Date(h.recordedAt).toLocaleString())+'</div>').join('')||'No reports yet.';
-  }catch(e){document.getElementById('summary').textContent=e.message;}} load();</script></body></html>`);
-});
-
-app.get("/api/admin/veterinary-aid", async (req, res) => {
-  if (!veterinaryAdminAuth(req, res)) return;
-  try {
-    const [registrations, statuses, mutes, history, playerRows] = await Promise.all([
-      veterinaryAidRegistrations.find({ active: true }).sort({ orgName: 1, playerId: 1 }).toArray(),
-      hospitalStatuses.find({}).toArray(), veterinaryAidMutes.find({}).toArray(),
-      veterinaryAidHistory.find({}).sort({ recordedAt: -1 }).limit(100).toArray(),
-      playerRegistrations.find({}, { projection: { _id: 0, playerId: 1, playerName: 1 } }).toArray()
-    ]);
-    const nameMap = new Map(playerRows.map(p => [String(p.playerId), p.playerName || null]));
-    const statusMap = new Map(statuses.map(x => [String(x.playerId), x]));
-    const muteSet = new Set(mutes.map(x => `${x.type}:${x.id}`));
-    const groups = new Map();
-    for (const r of registrations) {
-      const orgId = String(r.orgId || "unknown");
-      if (!groups.has(orgId)) groups.set(orgId, { orgId, orgName: r.orgName || `Organisation ${orgId}`, muted: muteSet.has(`organisation:${orgId}`), members: [] });
-      const s = statusMap.get(String(r.playerId));
-      const fresh = s?.updatedAt && Date.now() - new Date(s.updatedAt).getTime() < 3 * 60 * 1000;
-      groups.get(orgId).members.push({ playerId: String(r.playerId), playerName: nameMap.get(String(r.playerId)) || r.playerName || null, state: fresh && s.state === "hospital" ? "hospital" : "okay", until: s?.until || null, updatedAt: s?.updatedAt || null, muted: muteSet.has(`player:${r.playerId}`) });
-    }
-    const hospitalised = [...statusMap.values()].filter(s => s.state === "hospital" && s.updatedAt && Date.now() - new Date(s.updatedAt).getTime() < 3 * 60 * 1000).length;
-    res.set("Cache-Control", "no-store");
-    const namedHistory = history.map(h => ({ ...h, playerName: nameMap.get(String(h.playerId)) || null }));
-    res.json({ ok: true, registered: registrations.length, hospitalised, organisations: [...groups.values()], history: namedHistory });
-  } catch (e) { console.error("Veterinary Aid admin read failed:", e); res.status(500).json({ error: "Could not load Veterinary Aid data" }); }
-});
-
-app.post("/api/admin/veterinary-aid/mute", async (req, res) => {
-  if (!veterinaryAdminAuth(req, res)) return;
-  const type = String(req.body?.type || ""), id = String(req.body?.id || "").trim(), muted = req.body?.muted === true;
-  if (!["organisation", "player"].includes(type) || !id || id.length > 80) return res.status(400).json({ error: "Invalid mute target" });
-  try {
-    if (muted) await veterinaryAidMutes.updateOne({ type, id }, { $set: { type, id, mutedAt: new Date() } }, { upsert: true });
-    else await veterinaryAidMutes.deleteOne({ type, id });
-    res.json({ ok: true, type, id, muted });
-  } catch (e) { console.error("Veterinary Aid mute update failed:", e); res.status(500).json({ error: "Could not update mute" }); }
-});
 
 // Reject old clients from shared tracker endpoints. The private admin service
 // endpoints are exempt from the userscript version header because they are
@@ -1099,11 +978,9 @@ app.delete("/api/player-status", async (req, res) => {
 });
 
 
-// --------------------------------------------------
-// FLOCK HOSPITAL WATCH
-// --------------------------------------------------
+// STATURE player-name lookup and cache for the admin roster.
 
-function hospitalProfileUrl(playerId) {
+function statureProfileUrl(playerId) {
   return `https://playstature.com/index.php?page=profile&id=${encodeURIComponent(playerId)}`;
 }
 
@@ -1159,7 +1036,7 @@ async function getVerifiedPlayerName(playerId) {
       return cachedName;
     }
 
-    const response = await fetch(hospitalProfileUrl(id), {
+    const response = await fetch(statureProfileUrl(id), {
       method: "GET",
       redirect: "follow",
       headers: {
@@ -1196,209 +1073,6 @@ async function getVerifiedPlayerName(playerId) {
     return lastKnownName;
   }
 }
-
-async function sendHospitalDiscordAlert(playerId, orgId, orgName, until) {
-  const webhookUrl = process.env.DISCORD_WEBHOOK_URL;
-  if (!webhookUrl) return { sent: false, reason: "webhook_not_configured" };
-
-  const playerName = await getVerifiedPlayerName(playerId);
-  const safePlayerName = playerName
-    ? playerName.replace(/[\\*_`~|]/g, "")
-    : null;
-  const roleId = String(process.env.DISCORD_ROLE_ID || "").trim();
-  const validRoleId = /^\d{17,20}$/.test(roleId);
-  const message = [
-    validRoleId ? `<@&${roleId}>` : null,
-    "🚨 WeeWoo WeeWoo!",
-    "[Someone's in the hospital](https://playstature.com/hospital.php)",
-    `Organisation: **${String(orgName || `Organisation ${orgId}`).replace(/[\\*_`~|]/g, "")}** (ID: ${orgId})`,
-    `Member: **${safePlayerName ? `${safePlayerName} (ID: ${playerId})` : playerId}**`,
-    `Estimated release: <t:${until}:R>`,
-    "Treatability: **Unknown**"
-  ].filter(Boolean).join("\n");
-
-  const response = await fetch(webhookUrl, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      content: message,
-      flags: 4,
-      allowed_mentions: validRoleId
-        ? { parse: [], roles: [roleId] }
-        : { parse: [] }
-    })
-  });
-
-  if (!response.ok) {
-    const detail = await response.text().catch(() => "");
-    throw new Error(`Discord webhook returned HTTP ${response.status}${detail ? `: ${detail.slice(0, 200)}` : ""}`);
-  }
-  return { sent: true, playerName: safePlayerName };
-}
-
-// Receive hospital state from a verified Price Tracker session. Raw STATURE API keys are never sent here.
-app.post("/api/hospital-status", requirePriceAccess, async (req, res) => {
-  try {
-    // Identity and organisation come exclusively from the signed verification token.
-    const playerId = String(req.priceUser?.playerId ?? "").trim();
-    const orgId = String(req.priceUser?.orgId ?? "").trim();
-    const orgName = String(req.priceUser?.orgName || `Organisation ${orgId}`);
-    const state = String(req.body?.state ?? "").trim().toLowerCase();
-    const untilValue = req.body?.until;
-
-    if (!/^[a-zA-Z0-9_-]{1,80}$/.test(playerId)) {
-      return res.status(400).json({ error: "A valid verified player identity is required" });
-    }
-    if (!["hospital", "okay"].includes(state)) {
-      return res.status(400).json({ error: "state must be hospital or okay" });
-    }
-
-    let until = null;
-    if (state === "hospital") {
-      until = Number(untilValue);
-      if (!Number.isSafeInteger(until) || until <= 0) {
-        return res.status(400).json({ error: "A valid hospital release timestamp is required" });
-      }
-    }
-
-    try {
-      await forwardVeterinaryAid("/api/internal/veterinary-aid/report", {
-        playerId, orgId, orgName, state, until,
-        source: "price-tracker"
-      });
-    } catch (syncError) {
-      // Local reporting remains available during central outages; the next status poll retries.
-      console.error("Central Veterinary Aid hospital report sync failed:", syncError.message);
-    }
-
-    const now = new Date();
-    const existing = await hospitalStatuses.findOne({ playerId });
-    const wasHospital = existing?.state === "hospital";
-    const startingEpisode = state === "hospital" && !wasHospital;
-
-    if (state === "okay") {
-      await hospitalStatuses.updateOne(
-        { playerId },
-        {
-          $set: {
-            playerId, orgId, orgName,
-            state: "okay", until: null, treatability: "unknown",
-            updatedAt: now
-          },
-          $unset: {
-            episodeStartedAt: "",
-            notificationSentAt: ""
-          }
-        },
-        { upsert: true }
-      );
-      if (wasHospital) {
-        await veterinaryAidHistory.insertOne({ playerId, orgId, orgName, state: "okay", treatability: "unknown", recordedAt: now });
-      }
-      return res.json({ ok: true, state: "okay", treatability: "unknown", notified: false });
-    }
-
-    const episodeStartedAt = startingEpisode
-      ? now
-      : (existing?.episodeStartedAt || now);
-
-    await hospitalStatuses.updateOne(
-      { playerId },
-      {
-        $set: {
-          playerId, orgId, orgName,
-          state: "hospital", until, treatability: "unknown",
-          episodeStartedAt, updatedAt: now
-        },
-      },
-      { upsert: true }
-    );
-
-    if (startingEpisode) {
-      await veterinaryAidHistory.insertOne({ playerId, orgId, orgName, state: "hospital", until, treatability: "unknown", recordedAt: now });
-    }
-
-    // Mutes suppress Discord only; monitoring and history continue normally.
-    const latest = await hospitalStatuses.findOne({ playerId });
-    let notified = Boolean(latest?.notificationSentAt);
-
-    const muted = await veterinaryAidMutes.findOne({
-      $or: [{ type: "player", id: playerId }, { type: "organisation", id: orgId }]
-    });
-    if (!notified && !muted && String(process.env.VETERINARY_AID_SYNC_SECRET || "").length < 32) {
-      try {
-        const result = await sendHospitalDiscordAlert(playerId, orgId, orgName, until);
-        if (result.sent) {
-          await hospitalStatuses.updateOne(
-            { playerId, state: "hospital" },
-            { $set: { notificationSentAt: new Date() } }
-          );
-          notified = true;
-        }
-      } catch (discordError) {
-        console.error("Hospital Watch Discord notification failed:", discordError.message);
-        return res.status(502).json({
-          ok: false,
-          state: "hospital",
-          saved: true,
-          notified: false,
-          error: "Hospital status saved, but Discord notification failed; it will be retried."
-        });
-      }
-    }
-
-    res.json({
-      ok: true,
-      state: "hospital",
-      until,
-      notified,
-      muted: Boolean(muted),
-      treatability: "unknown",
-      notificationConfigured: Boolean(process.env.DISCORD_WEBHOOK_URL)
-    });
-  } catch (error) {
-    console.error("Hospital Watch report failed:", error);
-    res.status(500).json({ error: "Could not save hospital status" });
-  }
-});
-
-// Return only currently reported hospitalised players; stale reports disappear after 3 minutes.
-app.get("/api/hospital-status", async (req, res) => {
-  try {
-    const nowSeconds = Math.floor(Date.now() / 1000);
-    const staleBefore = new Date(Date.now() - 3 * 60 * 1000);
-    const players = await hospitalStatuses.find({
-      state: "hospital",
-      until: { $gt: nowSeconds },
-      updatedAt: { $gte: staleBefore }
-    }, {
-      projection: { _id: 0, playerId: 1, until: 1, episodeStartedAt: 1, updatedAt: 1 }
-    }).sort({ until: 1 }).limit(200).toArray();
-
-    const registeredNames = await playerRegistrations.find(
-      { playerId: { $in: players.map(player => String(player.playerId)) } },
-      { projection: { _id: 0, playerId: 1, playerName: 1 } }
-    ).toArray();
-    const nameMap = new Map(registeredNames.map(row => [String(row.playerId), row.playerName || null]));
-    res.json({
-      ok: true,
-      count: players.length,
-      players: players.map(player => ({
-        playerId: player.playerId,
-        playerName: nameMap.get(String(player.playerId)) || null,
-        until: player.until,
-        detectedAt: player.episodeStartedAt,
-        updatedAt: player.updatedAt,
-        profileUrl: hospitalProfileUrl(player.playerId)
-      })),
-      asOf: new Date()
-    });
-  } catch (error) {
-    console.error("Hospital Watch roster failed:", error);
-    res.status(500).json({ error: "Could not retrieve hospital status" });
-  }
-});
-
 
 // Server-to-server access management, called only by the authenticated Flock Clock admin panel.
 app.get("/api/internal/admin/price-access", async (req, res) => {
@@ -1472,10 +1146,6 @@ async function start() {
   observations = db.collection("price_observations");
   playerStatuses = db.collection("player_statuses");
   playerRegistrations = db.collection("player_registrations");
-  hospitalStatuses = db.collection("hospital_statuses");
-  veterinaryAidRegistrations = db.collection("veterinary_aid_registrations");
-  veterinaryAidHistory = db.collection("veterinary_aid_history");
-  veterinaryAidMutes = db.collection("veterinary_aid_mutes");
   travelSales = db.collection("travel_sales");
   priceAccessOverrides = db.collection("price_access_overrides");
 
@@ -1502,17 +1172,10 @@ async function start() {
       { upsert: true }
     );
   }
-  await hospitalStatuses.createIndex({ playerId: 1 }, { unique: true });
-  await veterinaryAidRegistrations.createIndex({ playerId: 1 }, { unique: true });
-  await veterinaryAidRegistrations.createIndex({ active: 1, lastSeenAt: -1 });
-  await veterinaryAidRegistrations.createIndex({ orgId: 1, playerId: 1 });
-  await veterinaryAidHistory.createIndex({ playerId: 1, recordedAt: -1 });
-  await veterinaryAidMutes.createIndex({ type: 1, id: 1 }, { unique: true });
   await travelSales.createIndex({ playerId: 1, sourceKey: 1 }, { unique: true });
   await travelSales.createIndex({ playerId: 1, status: 1, eventType: 1, itemName: 1, quantity: 1, loss: 1, soldAt: 1 });
   await travelSales.createIndex({ playerId: 1, soldAt: -1 });
   await travelSales.createIndex({ soldAt: -1, sourceVersion: 1 });
-  await hospitalStatuses.createIndex({ state: 1, until: 1, updatedAt: -1 });
   await playerStatuses.createIndex({ city: 1, arrives: 1 });
   // Keep arrival records long enough to cover the full half-hour window.
   // Active-travel counts independently ignore reports older than 3 minutes.
