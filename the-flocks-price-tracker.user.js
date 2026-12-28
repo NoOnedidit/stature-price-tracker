@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         The Flock's Price Tracker
 // @namespace    stature-price-tracker
-// @version      2.7.24
+// @version      2.7.25
 // @description  Price Tracker with 30-minute price-cycle collection and reduced background polling
 // @match        https://playstature.com/*
 // @grant        GM_xmlhttpRequest
@@ -18,7 +18,7 @@
     'use strict';
 
     const API = 'https://lamb.playstature.com/prices';
-    const SCRIPT_VERSION = '2.7.24';
+    const SCRIPT_VERSION = '2.7.25';
     const UPDATE_URL = 'https://greasyfork.org/scripts/608256';
     const REFRESH_INTERVAL = 30 * 60 * 1000; // Match STATURE price changes every half hour.
         const LAST_SCAN_KEY = 'flock_last_scan_v1';
@@ -1629,15 +1629,9 @@
                 white-space: nowrap;
             }
 
+            /* Match Flock Clock's launcher: title only, with no extra restore-button footprint. */
             #stature-tracker-panel.st-minimized #stature-minimize-button {
-                width: 22px;
-                height: 22px;
-                min-width: 22px;
-                padding: 0;
-                border-radius: 50%;
-                font-size: 13px;
-                line-height: 20px;
-                flex: 0 0 22px;
+                display: none !important;
             }
         `;
 
@@ -1731,6 +1725,18 @@
 
         minimizeButton.addEventListener('click', () => {
             panel.classList.toggle('st-minimized');
+            updateMinimizeState();
+        });
+
+        // In the minimized state, the whole pill acts as the restore target,
+        // matching Flock Clock's single-button launcher.
+        header.addEventListener('click', () => {
+            if (!panel.classList.contains('st-minimized')) return;
+            if (suppressMinimizeClick) {
+                suppressMinimizeClick = false;
+                return;
+            }
+            panel.classList.remove('st-minimized');
             updateMinimizeState();
         });
 
