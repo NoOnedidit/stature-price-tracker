@@ -969,7 +969,7 @@
 
         panel.innerHTML = `
             <div class="st-header">
-                <strong>FLOCKHOUSE <span class="st-brand-subtitle">PRICE TRACKER</span></strong>
+                <strong>PRICE TRACKER</strong>
                 <div class="st-header-actions">
                     <button id="stature-settings-button" type="button" title="Settings" aria-label="Settings">⚙</button>
                     <button id="stature-minimize-button"
@@ -1605,13 +1605,14 @@
             }
 
             #stature-tracker-panel.st-minimized #stature-minimize-button {
-                width: 20px;
-                height: 20px;
-                min-width: 20px;
+                width: 16px;
+                height: 16px;
+                min-width: 16px;
                 padding: 0;
                 border-radius: 50%;
-                font-size: 13px;
-                line-height: 20px;
+                font-size: 11px;
+                line-height: 14px;
+                flex: 0 0 16px;
             }
         `;
 
