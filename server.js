@@ -165,7 +165,7 @@ async function requirePriceAccess(req, res, next) {
 
 // Version policy. Set MIN_SCRIPT_VERSION in the deployment environment to raise the enforcement floor
 // without changing the source. Keep LATEST_SCRIPT_VERSION aligned with releases.
-const LATEST_SCRIPT_VERSION = process.env.LATEST_SCRIPT_VERSION || "2.7.18";
+const LATEST_SCRIPT_VERSION = process.env.LATEST_SCRIPT_VERSION || "2.7.22";
 const MIN_SCRIPT_VERSION = process.env.MIN_SCRIPT_VERSION || "2.7.13";
 const SCRIPT_UPDATE_URL = "https://greasyfork.org/scripts/608256";
 
