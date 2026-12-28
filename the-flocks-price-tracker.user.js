@@ -1571,28 +1571,47 @@
             }
 
             #stature-tracker-panel.st-minimized {
-                width: auto !important;
+                display: inline-flex;
+                width: max-content !important;
+                max-width: none;
+                min-width: 0 !important;
                 height: auto !important;
-                min-width: 0;
-                min-height: 0;
-                max-width: 88vw;
+                min-height: 0 !important;
+                padding: 0;
                 resize: none;
                 overflow: hidden;
-                border-radius: 20px;
+                border-radius: 999px;
             }
 
             #stature-tracker-panel.st-minimized .st-body,
-            #stature-tracker-panel.st-minimized #stature-settings-button {
-                display: none;
+            #stature-tracker-panel.st-minimized #stature-settings-button,
+            #stature-tracker-panel.st-minimized .st-brand-subtitle {
+                display: none !important;
             }
 
             #stature-tracker-panel.st-minimized .st-header {
-                padding: 5px 7px;
-                gap: 7px;
+                width: auto;
+                min-height: 0;
+                padding: 3px 5px 3px 9px;
+                gap: 5px;
+                border: 0;
             }
 
             #stature-tracker-panel.st-minimized .st-header strong {
-                font-size: 12px;
+                font-size: 10px;
+                line-height: 1;
+                letter-spacing: .35px;
+                white-space: nowrap;
+            }
+
+            #stature-tracker-panel.st-minimized #stature-minimize-button {
+                width: 20px;
+                height: 20px;
+                min-width: 20px;
+                padding: 0;
+                border-radius: 50%;
+                font-size: 13px;
+                line-height: 20px;
             }
         `;
 
