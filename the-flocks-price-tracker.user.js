@@ -1,31 +1,32 @@
 // ==UserScript==
 // @name         The Flock's Price Tracker
 // @namespace    stature-price-tracker
-// @version      2.7.14
-// @updateURL    https://raw.githubusercontent.com/NoOnedidit/stature-price-tracker/refs/heads/main/the-flocks-price-tracker.user.js
-// @downloadURL  https://raw.githubusercontent.com/NoOnedidit/stature-price-tracker/refs/heads/main/the-flocks-price-tracker.user.js
-// @description  Price Tracker
+// @version      2.7.21
+// @description  Price Tracker with 30-minute price-cycle collection and reduced background polling
 // @match        https://playstature.com/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
-// @connect      stature-price-tracker.onrender.com
+// @connect      lamb.playstature.com
 // @connect      playstature.com
 // @run-at       document-idle
+// @downloadURL https://update.greasyfork.org/scripts/608256/The%20Flock%27s%20Price%20Tracker.user.js
+// @updateURL https://update.greasyfork.org/scripts/608256/The%20Flock%27s%20Price%20Tracker.meta.js
 // ==/UserScript==
 
 (function () {
     'use strict';
 
-    const API = 'https://stature-price-tracker.onrender.com';
-    const SCRIPT_VERSION = '2.7.14';
-    const UPDATE_URL = 'https://github.com/NoOnedidit/stature-price-tracker/blob/main/the-flocks-price-tracker.user.js';
-    const REFRESH_INTERVAL = 15 * 60 * 1000;
-    const PLAYER_REPORT_INTERVAL = 60000;
-    const HOSPITAL_CHECK_INTERVAL = 60000;
-    const LAST_SCAN_KEY = 'flock_last_scan_v1';
+    const API = 'https://lamb.playstature.com/prices';
+    const SCRIPT_VERSION = '2.7.21';
+    const UPDATE_URL = 'https://greasyfork.org/scripts/608256';
+    const REFRESH_INTERVAL = 30 * 60 * 1000; // Match STATURE price changes every half hour.
+        const LAST_SCAN_KEY = 'flock_last_scan_v1';
     const ALLOWANCE_SNAPSHOT_KEY = 'flock_allowance_snapshot_v2';
     const STATURE_API = 'https://playstature.com/api/v1/';
+    const TAB_LEADER_RETRY_INTERVAL = 5000;
+    const SHARED_PRICES_CACHE_KEY = 'flock_price_tracker_shared_prices_v1';
+    const TRAVEL_POLLING_LOCK = 'flock-price-tracker-travel-polling-v1';
 
     // Player-owned browser data must never be shared between registered STATURE accounts.
     // The verified player ID is assigned by /api/access/verify, not entered by the user.
@@ -51,14 +52,66 @@
     let sharedPrices = [];
     let currentLocationPrices = [];
     let currentLocation = null;
-    let playerReportInProgress = false;
-    let playerCounts = [];
-    let playerCountsUpdatedAt = null;
     let priceAccessToken = GM_getValue('flock_price_access_token', null);
     let priceAccessExpiresAt = Number(GM_getValue('flock_price_access_expires_at', 0)) || 0;
     let priceAccessPromise = null;
-    let hospitalCheckInProgress = false;
-    let hospitalCheckIntervalId = null;
+
+    // --------------------------------------------------
+    // CROSS-TAB POLLING LEADERS
+    // --------------------------------------------------
+
+    // Web Locks elect one tab across the browser profile. Followers retry every
+    // few seconds and automatically take over if the leader tab closes.
+    function runAsTabLeader(lockName, onLeader, onFollower) {
+        let stopped = false;
+        let active = false;
+        let followerNotified = false;
+
+        const attempt = async () => {
+            if (stopped || active) return;
+            if (!navigator.locks || typeof navigator.locks.request !== 'function') {
+                if (!followerNotified) {
+                    followerNotified = true;
+                    onFollower?.(false);
+                }
+                return;
+            }
+
+            try {
+                await navigator.locks.request(lockName, { mode: 'exclusive', ifAvailable: true }, async lock => {
+                    if (!lock || stopped) return;
+                    active = true;
+                    followerNotified = false;
+                    let releaseOnPageExit;
+                    const pageExit = new Promise(resolve => {
+                        releaseOnPageExit = resolve;
+                        window.addEventListener('pagehide', resolve, { once: true });
+                    });
+                    try {
+                        await onLeader?.();
+                        await pageExit;
+                    } finally {
+                        window.removeEventListener('pagehide', releaseOnPageExit);
+                        active = false;
+                    }
+                });
+            } catch (error) {
+                console.warn('[Flock Tracker] Cross-tab leader election failed:', error);
+            }
+
+            if (!active && !stopped && !followerNotified) {
+                followerNotified = true;
+                onFollower?.(true);
+            }
+        };
+
+        attempt();
+        const retryId = setInterval(attempt, TAB_LEADER_RETRY_INTERVAL);
+        return () => {
+            stopped = true;
+            clearInterval(retryId);
+        };
+    }
 
     // --------------------------------------------------
     // HELPERS
@@ -586,7 +639,6 @@
         const registered = Boolean(apiKey && playerId);
         const form = document.getElementById('stature-player-registration-form');
         const info = document.getElementById('stature-player-registration-info');
-        const updated = document.getElementById('stature-player-counts-updated');
         const changeButton = document.getElementById('stature-player-change-key-button');
         const editing = Boolean(form && form.dataset.editing === 'true');
 
@@ -598,7 +650,6 @@
         if (changeButton) changeButton.hidden = !registered || editing;
         const status = document.getElementById('stature-player-registration-status');
         if (status && !status.textContent.trim()) status.textContent = registered ? 'STATURE API connected' : 'STATURE API not connected';
-        if (updated) updated.hidden = true;
         updateLastScanDisplay();
     }
 
@@ -636,9 +687,7 @@
                 'success'
             );
 
-            await startFlockHospitalMonitoring();
-            await reportPlayerStatus();
-            await refreshPlayerCounts();
+
             await refreshPrices(false);
             await syncCompletedSales();
             await refreshTravelProfit();
@@ -651,144 +700,6 @@
                 ? 'Save New API Key'
                 : 'Register API Key';
         }
-    }
-
-    async function reportPlayerStatus() {
-        if (playerReportInProgress) return;
-
-        const apiKey = GM_getValue('flock_stature_api_key', null);
-        const playerId = GM_getValue('flock_stature_player_id', null);
-        if (!apiKey || !playerId) return;
-
-        playerReportInProgress = true;
-        try {
-            const result = await statureRequest('user', 'status', apiKey);
-            const travel = result?.data?.status?.travel ?? null;
-            const detectedLocation = getDestination();
-            const lastLocation = detectedLocation || GM_getValue(playerScopedKey('flock_last_logged_location'), null);
-
-            // Report the last market page location plus status.travel only. District data is never read or sent.
-            const saved = await request('POST', '/api/player-status', {
-                playerId: String(playerId),
-                lastLocation: lastLocation?.id || null,
-                travel: travel && typeof travel === 'object'
-                    ? { city: travel.city, state: travel.state, departed: travel.departed, arrives: travel.arrives }
-                    : null
-            });
-
-            const stamp = new Date().toISOString().replace('T', ' ').replace('Z', ' UTC');
-            if (saved.travelling) {
-                playerActivityMessage(`Reporting travel to ${saved.destination} · Last report ${stamp}`, 'success');
-            } else {
-                playerActivityMessage(`Location report updated · Last report ${stamp}`);
-            }
-        } catch (error) {
-            playerActivityMessage(`Status report failed: ${errorText(error)}`, 'error');
-        } finally {
-            playerReportInProgress = false;
-        }
-    }
-
-    // --------------------------------------------------
-    // VETERINARY AID — automatic hospital monitoring for every verified Price Tracker user.
-    // Runs while the member is online on any STATURE page. Treatability remains unknown.
-    // --------------------------------------------------
-
-    async function checkFlockHospitalStatus() {
-        if (hospitalCheckInProgress) return;
-        const apiKey = GM_getValue('flock_stature_api_key', null);
-        if (!apiKey) return;
-
-        hospitalCheckInProgress = true;
-        try {
-            const result = await statureRequest('user', 'status', apiKey);
-            const status = result?.data?.status?.status;
-            const state = String(status?.state || '').toLowerCase();
-            if (state !== 'hospital' && state !== 'okay') {
-                throw new Error(`Unsupported STATURE status: ${state || 'missing'}`);
-            }
-            const until = state === 'hospital' ? Number(status.until) : null;
-            if (state === 'hospital' && (!Number.isSafeInteger(until) || until <= 0)) {
-                throw new Error('STATURE returned hospital status without a valid release timestamp.');
-            }
-            await priceRequest('POST', '/api/hospital-status', { state, until });
-        } catch (error) {
-            console.warn('[Veterinary Aid] Hospital status check failed:', error.message || error);
-        } finally {
-            hospitalCheckInProgress = false;
-        }
-    }
-
-    async function startFlockHospitalMonitoring() {
-        const apiKey = GM_getValue('flock_stature_api_key', null);
-        if (!apiKey) return;
-        try {
-            // Force a fresh verification so the signed token and organisation are current
-            // even when the script is opened on a non-travel page.
-            await ensurePriceAccess(true);
-            await checkFlockHospitalStatus();
-            if (!hospitalCheckIntervalId) {
-                hospitalCheckIntervalId = setInterval(checkFlockHospitalStatus, HOSPITAL_CHECK_INTERVAL);
-            }
-            console.log('[Veterinary Aid] Automatic hospital monitoring active.');
-        } catch (error) {
-            console.warn('[Veterinary Aid] Could not start hospital monitoring:', error.message || error);
-        }
-    }
-
-    function destinationLabel(destination) {
-        const wantedId = playerDestinationId(destination);
-        const matchingPrice = sharedPrices.find(price =>
-            playerDestinationId(price.destinationName || price.destination) === wantedId
-        );
-        if (matchingPrice?.destinationName) return matchingPrice.destinationName;
-        if (wantedId === 'kestrel_crossing') return 'Kestrel Crossing';
-        return String(destination || 'Unknown')
-            .split(/[_-]+/)
-            .map(part => part ? part.charAt(0).toUpperCase() + part.slice(1) : '')
-            .join(' ');
-    }
-
-    async function refreshPlayerCounts() {
-        const apiKey = GM_getValue('flock_stature_api_key', null);
-        const playerId = GM_getValue('flock_stature_player_id', null);
-
-        // Shared player activity is only requested and displayed after local API-key registration.
-        if (!apiKey || !playerId) {
-            playerCounts = [];
-            playerCountsUpdatedAt = null;
-            updatePlayerRegistrationDisplay();
-            renderLocations();
-            return;
-        }
-
-        try {
-            const result = await request('GET', '/api/player-status');
-            playerCounts = Array.isArray(result.counts) ? result.counts : [];
-            playerCountsUpdatedAt = result.asOf ? new Date(result.asOf) : new Date();
-            renderPlayerCounts();
-        } catch (error) {
-            const updated = document.getElementById('stature-player-counts-updated');
-            if (updated) {
-                updated.hidden = false;
-                updated.textContent = `Could not load player counts: ${error.message || 'API error'}`;
-            }
-        }
-    }
-
-    function renderPlayerCounts() {
-        const updated = document.getElementById('stature-player-counts-updated');
-        const registered = Boolean(
-            GM_getValue('flock_stature_api_key', null) &&
-            GM_getValue('flock_stature_player_id', null)
-        );
-        if (updated) {
-            updated.hidden = !registered;
-            updated.textContent = playerCountsUpdatedAt
-                ? `Player counts updated ${playerCountsUpdatedAt.toISOString().replace('T', ' ').replace('Z', ' UTC')}`
-                : 'Waiting for player reports...';
-        }
-        renderLocations();
     }
 
     // --------------------------------------------------
@@ -965,6 +876,7 @@
             }
 
             sharedPrices = keepNewestPrices(prices);
+            GM_setValue(SHARED_PRICES_CACHE_KEY, sharedPrices);
 
             renderPrices();
 
@@ -1057,7 +969,7 @@
 
         panel.innerHTML = `
             <div class="st-header">
-                <span class="st-brand"><span class="st-eyebrow">FLOCK CLOCK · THE FLOCKHOUSE</span><strong>Price Tracker</strong></span>
+                <strong>Flock Tracker</strong>
                 <div class="st-header-actions">
                     <button id="stature-settings-button" type="button" title="Settings" aria-label="Settings">⚙</button>
                     <button id="stature-minimize-button"
@@ -1150,7 +1062,7 @@
                 </div>
 
                 <div class="st-footer">
-                    Automatic scan on travel pages · Shared prices refresh every 15 minutes
+                    Scan runs when the travel page opens · Prices refresh every 30 minutes
                 </div>
             </div>
         `;
@@ -1159,18 +1071,28 @@
 
         style.textContent = `
             #stature-tracker-panel {
-                --st-bg:#171d19; --st-panel:#222b24; --st-line:#465849;
-                --st-muted:#d0dacb; --st-text:#f0f5ed; --st-green:#b6e0ad;
-                position:fixed; right:15px; bottom:15px; z-index:999999;
-                display:flex; flex-direction:column; width:min(420px,92vw);
-                min-width:min(320px,92vw); min-height:0; max-width:92vw;
-                max-height:82vh; height:auto; resize:none; overflow:hidden;
-                box-sizing:border-box;
-                background:radial-gradient(ellipse at 12% 0%,#304432 0,transparent 40%),linear-gradient(180deg,#171d19 0,#202a22 100%);
-                color:var(--st-text); border:1px solid var(--st-line);
-                border-radius:18px; box-shadow:0 12px 30px #080d0980;
-                font-family:system-ui,-apple-system,Segoe UI,sans-serif;
-                font-size:13px; line-height:1.5;
+                position: fixed;
+                right: 15px;
+                bottom: 15px;
+                z-index: 999999;
+                display: flex;
+                flex-direction: column;
+                width: min(300px, 88vw);
+                min-width: min(260px, 88vw);
+                min-height: 0;
+                max-width: 88vw;
+                max-height: 82vh;
+                height: auto;
+                resize: none;
+                overflow: hidden;
+                box-sizing: border-box;
+                background: #20242b;
+                color: #eeeeee;
+                border: 1px solid #59616e;
+                border-radius: 9px;
+                box-shadow: 0 4px 18px rgba(0,0,0,.45);
+                font-family: Arial, sans-serif;
+                font-size: 13px;
             }
 
             #stature-tracker-panel .st-header {
@@ -1182,25 +1104,25 @@
                 align-items: center;
                 gap: 10px;
                 padding: 7px 9px;
-                background: #222b24;
-                border-bottom: 1px solid #465849;
+                background: #303741;
+                border-bottom: 1px solid #454b55;
                 cursor: move;
                 user-select: none;
                 touch-action: none;
             }
 
-            #stature-tracker-panel .st-brand { display:flex; flex-direction:column; gap:1px; pointer-events:none; }
-            #stature-tracker-panel .st-eyebrow { color:#c5e5b9; font-size:9px; font-weight:850; letter-spacing:.13em; }
-            #stature-tracker-panel .st-header strong { color:#f5f8f2; font-size:17px; font-weight:850; letter-spacing:-.035em; line-height:1.2; pointer-events:none; }
+            #stature-tracker-panel .st-header strong {
+                font-size: 13px;
+                pointer-events: none;
+            }
 
             #stature-tracker-panel button {
-                background: #19221b;
+                background: #343b46;
                 color: white;
-                border: 1px solid #607363;
-                border-radius: 10px;
-                padding: 8px 11px;
-                font-size: 11px;
-                font-weight: 700;
+                border: 1px solid #59616e;
+                border-radius: 5px;
+                padding: 5px 6px;
+                font-size: 10px;
                 cursor: pointer;
             }
 
@@ -1241,9 +1163,9 @@
             #stature-tracker-panel .st-status {
                 flex: 0 0 auto;
                 padding: 5px 9px;
-                color: #d0dacb;
+                color: #cccccc;
                 font-size: 11px;
-                border-bottom: 1px solid #465849;
+                border-bottom: 1px solid #383e47;
             }
 
             #stature-tracker-panel .st-controls {
@@ -1256,7 +1178,7 @@
 
             #stature-tracker-panel .st-current-location {
                 flex: 1 1 100%;
-                color: #b6e0ad;
+                color: #8fc7ff;
                 font-weight: bold;
                 padding: 1px;
                 font-size: 11px;
@@ -1267,8 +1189,8 @@
                 flex: 0 0 auto;
                 gap: 3px;
                 padding: 4px 7px 0;
-                border-bottom: 1px solid #465849;
-                background: #222b24;
+                border-bottom: 1px solid #454b55;
+                background: #292f38;
             }
 
             #stature-tracker-panel .st-tab-button {
@@ -1278,15 +1200,15 @@
                 border-bottom: 0;
                 border-radius: 5px 5px 0 0;
                 background: transparent;
-                color: #d0dacb;
+                color: #aab3bf;
                 font-size: 10px;
                 white-space: nowrap;
             }
 
             #stature-tracker-panel .st-tab-button.active {
-                background: #171d19;
-                border-color: #607363;
-                color: #b6e0ad;
+                background: #20242b;
+                border-color: #59616e;
+                color: #8fc7ff;
                 font-weight: bold;
             }
 
@@ -1312,7 +1234,7 @@
             #stature-tracker-panel .st-player-panel {
                 padding: 9px 10px;
                 margin: 6px;
-                border: 1px solid #465849;
+                border: 1px solid #454b55;
                 border-radius: 7px;
                 flex: 0 0 auto;
             }
@@ -1326,7 +1248,7 @@
             }
 
             #stature-tracker-panel .st-player-heading {
-                color: #b6e0ad;
+                color: #8fc7ff;
                 font-weight: bold;
                 margin: 0 0 4px;
                 font-size: 11px;
@@ -1336,7 +1258,7 @@
             #stature-tracker-panel .st-player-registration-info,
             #stature-tracker-panel .st-player-registration-status,
             #stature-tracker-panel .st-player-updated {
-                color: #d0dacb;
+                color: #aab3bf;
                 font-size: 10px;
                 line-height: 1.5;
                 margin: 3px 0 5px;
@@ -1354,9 +1276,9 @@
                 flex: 1 1 auto;
                 min-width: 0;
                 box-sizing: border-box;
-                background: #19221b;
+                background: #343b46;
                 color: #fff;
-                border: 1px solid #607363;
+                border: 1px solid #59616e;
                 border-radius: 5px;
                 padding: 7px;
                 margin: 0;
@@ -1383,9 +1305,9 @@
                 width: auto;
                 padding: 6px 9px;
                 margin: 3px 0 5px;
-                border: 1px solid #607363;
+                border: 1px solid #59616e;
                 border-radius: 5px;
-                background: #19221b;
+                background: #343b46;
                 color: #fff;
                 font-size: 10px;
                 cursor: pointer;
@@ -1400,39 +1322,10 @@
                 }
             }
 
-            #stature-tracker-panel .st-player-count-heading {
-                margin-top: 16px;
-                padding-top: 10px;
-                border-top: 1px solid #465849;
-            }
-
-            #stature-tracker-panel .st-player-count-row {
-                display: flex;
-                justify-content: space-between;
-                gap: 8px;
-                padding: 9px 3px;
-                border-bottom: 1px solid #465849;
-                font-size: 11px;
-            }
-
-            #stature-tracker-panel .st-player-destination {
-                color: #f0f5ed;
-            }
-
-            #stature-tracker-panel .st-player-count {
-                color: #b6e0ad;
-                white-space: nowrap;
-            }
-
-            #stature-tracker-panel .st-player-empty {
-                color: #d0dacb;
-                font-size: 11px;
-                padding: 8px 3px;
-            }
 
             #stature-tracker-panel .st-opportunity {
                 padding: 8px 4px;
-                border-bottom: 1px solid #465849;
+                border-bottom: 1px solid #353b44;
             }
 
             #stature-tracker-panel .st-opportunity-name {
@@ -1441,39 +1334,39 @@
             }
 
             #stature-tracker-panel .st-opportunity-detail {
-                color: #d0dacb;
+                color: #c4cbd4;
                 font-size: 11px;
                 line-height: 1.5;
             }
 
             #stature-tracker-panel .st-profit {
-                color: #b6e0ad;
+                color: #7ee787;
                 font-weight: bold;
             }
 
             #stature-tracker-panel .st-loss {
-                color: #ffaaa0;
+                color: #ff9b9b;
                 font-weight: bold;
             }
 
             #stature-tracker-panel .st-no-route {
-                color: #d0dacb;
+                color: #aab3bf;
                 font-size: 11px;
             }
 
             #stature-tracker-panel .st-search-wrap {
                 flex: 0 0 auto;
                 padding: 5px 8px 3px;
-                border-bottom: 1px solid #465849;
+                border-bottom: 1px solid #383e47;
             }
 
             #stature-tracker-panel #stature-item-search {
                 display: block;
                 width: 100%;
                 box-sizing: border-box;
-                background: #19221b;
-                color: #f0f5ed;
-                border: 1px solid #607363;
+                background: #343b46;
+                color: #ffffff;
+                border: 1px solid #59616e;
                 border-radius: 5px;
                 padding: 7px;
                 font-size: 11px;
@@ -1481,7 +1374,7 @@
             }
 
             #stature-tracker-panel #stature-item-search:focus {
-                border-color: #b6e0ad;
+                border-color: #8fc7ff;
             }
 
             #stature-tracker-panel .st-search-results {
@@ -1493,17 +1386,17 @@
 
             #stature-tracker-panel .st-search-item {
                 padding: 7px 3px;
-                border-top: 1px solid #465849;
+                border-top: 1px solid #454b55;
             }
 
             #stature-tracker-panel .st-search-item-title {
-                color: #b6e0ad;
+                color: #8fc7ff;
                 font-weight: bold;
                 margin-bottom: 5px;
             }
 
             #stature-tracker-panel .st-search-heading {
-                color: #c5e5b9;
+                color: #e4c47a;
                 font-size: 10px;
                 font-weight: bold;
                 text-transform: uppercase;
@@ -1515,36 +1408,36 @@
                 justify-content: space-between;
                 gap: 8px;
                 padding: 4px 2px;
-                border-bottom: 1px solid #465849;
+                border-bottom: 1px solid #353b44;
                 font-size: 11px;
             }
 
             #stature-tracker-panel .st-search-location {
                 min-width: 0;
                 overflow-wrap: anywhere;
-                color: #edf3e9;
+                color: #d7dce3;
             }
 
             #stature-tracker-panel .st-search-detail {
                 flex: 0 0 auto;
                 text-align: right;
-                color: #d0dacb;
+                color: #c4cbd4;
             }
 
             #stature-tracker-panel .st-search-best {
-                color: #b6e0ad;
+                color: #7ee787;
                 font-weight: bold;
             }
 
             #stature-tracker-panel .st-search-time {
                 display: block;
-                color: #b3c0b0;
+                color: #8793a1;
                 font-size: 9px;
                 margin-top: 2px;
             }
 
             #stature-tracker-panel .st-search-empty {
-                color: #d0dacb;
+                color: #aab3bf;
                 font-size: 11px;
                 padding: 6px 2px;
             }
@@ -1558,10 +1451,10 @@
             }
 
             #stature-tracker-panel .st-locations-dropdown {
-                border: 1px solid #465849;
+                border: 1px solid #454b55;
                 border-radius: 5px;
-                background: #222b24;
-                color: #c5e5b9;
+                background: #292f38;
+                color: #e4c47a;
                 font-size: 11px;
             }
 
@@ -1579,7 +1472,7 @@
             }
 
             #stature-tracker-panel .st-location-group {
-                border-bottom: 1px solid #465849;
+                border-bottom: 1px solid #454b55;
                 padding: 3px 0;
             }
 
@@ -1588,7 +1481,7 @@
                 width: 100%;
                 border: 0;
                 background: transparent;
-                color: #b6e0ad;
+                color: #8fc7ff;
                 cursor: pointer;
                 text-align: left;
                 font: inherit;
@@ -1598,13 +1491,13 @@
                 touch-action: manipulation;
             }
             #stature-tracker-panel .st-location-toggle:focus-visible {
-                outline: 2px solid #b6e0ad;
+                outline: 2px solid #8fc7ff;
                 outline-offset: 2px;
             }
             #stature-tracker-panel .st-location-content[hidden] { display: none !important; }
 
             #stature-tracker-panel .st-location-category {
-                color: #c5e5b9;
+                color: #e4c47a;
                 font-size: 10px;
                 font-weight: bold;
                 text-transform: uppercase;
@@ -1616,31 +1509,36 @@
                 justify-content: space-between;
                 gap: 8px;
                 padding: 4px 2px;
-                border-top: 1px solid #465849;
+                border-top: 1px solid #353b44;
                 font-size: 10px;
             }
 
             #stature-tracker-panel .st-location-item {
                 min-width: 0;
                 overflow-wrap: anywhere;
-                color: #edf3e9;
+                color: #d7dce3;
             }
 
             #stature-tracker-panel .st-location-values {
                 flex: 0 0 auto;
                 text-align: right;
-                color: #d0dacb;
+                color: #c4cbd4;
                 white-space: nowrap;
             }
 
             #stature-tracker-panel .st-location-updated {
                 display: block;
-                color: #b3c0b0;
+                color: #8793a1;
                 font-size: 9px;
                 margin-top: 2px;
             }
 
-            #stature-tracker-panel .st-price-count { flex:0 0 auto; display:flex; align-items:center; margin:9px 10px 7px; padding:9px 11px; color:#d0dacb; font-size:11px; font-weight:750; border:1px solid #465849; border-radius:11px; background:rgba(34,43,36,.88); }
+            #stature-tracker-panel .st-price-count {
+                flex: 0 0 auto;
+                padding: 7px 12px 8px;
+                color: #aab3bf;
+                font-size: 11px;
+            }
 
             #stature-tracker-panel .st-prices {
                 flex: 0 1 auto;
@@ -1653,7 +1551,7 @@
             #stature-tracker-panel .st-section {
                 padding: 7px 4px 4px;
                 margin-top: 5px;
-                color: #c5e5b9;
+                color: #e4c47a;
                 font-size: 11px;
                 font-weight: bold;
                 text-transform: uppercase;
@@ -1663,11 +1561,11 @@
             #stature-tracker-panel .st-footer {
                 flex: 0 0 auto;
                 padding: 5px 8px;
-                background: #222b24;
-                color: #d0dacb;
+                background: #292f38;
+                color: #9da8b5;
                 font-size: 10px;
                 text-align: center;
-                border-top: 1px solid #465849;
+                border-top: 1px solid #454b55;
             }
 
             #stature-tracker-panel.st-minimized {
@@ -1887,7 +1785,7 @@
                 // 15-minute background refresh and the manual refresh button.
                 refreshPrices(false);
                 renderLocations();
-                refreshPlayerCounts();
+
             }
         }
 
@@ -2037,10 +1935,6 @@
         const container = document.getElementById('stature-locations-wrap');
         if (!container) return;
 
-        const hasPlayerAccess = Boolean(
-            GM_getValue('flock_stature_api_key', null) &&
-            GM_getValue('flock_stature_player_id', null)
-        );
         // /api/prices contains observations from many visits. Keep exactly the
         // newest observation for each destination + item + category before
         // calculating flips, so an old price cannot create a stale opportunity.
@@ -2062,12 +1956,10 @@
         if (container.dataset.priceSignature === signature) {
             container.querySelectorAll('.st-location-group').forEach(group => {
                 const id = group.dataset.locationId;
-                const counts = playerCounts.find(item => playerDestinationId(item.destination) === id) || {};
                 const toggle = group.querySelector('.st-location-toggle');
                 if (toggle) {
                     const expanded = group.dataset.expanded === 'true';
-                    toggle.textContent = `${expanded ? '▾' : '▸'} ${group.dataset.locationName} · ${group.dataset.itemCount} flip(s)` +
-                        (hasPlayerAccess ? ` · ${Number(counts.arrivals || 0)} players` : '');
+                    toggle.textContent = `${expanded ? '▾' : '▸'} ${group.dataset.locationName} · ${group.dataset.itemCount} flip(s)`;
                     toggle.setAttribute('aria-expanded', String(expanded));
                 }
             });
@@ -2157,13 +2049,6 @@
         intro.textContent = `${opportunitiesByLocation.length} buying location(s) · Based on the latest scan for each location`;
         container.appendChild(intro);
 
-        if (hasPlayerAccess) {
-            const playerInfo = document.createElement('div');
-            playerInfo.className = 'st-no-route';
-            playerInfo.style.padding = '0 2px 8px';
-            playerInfo.textContent = 'Player count includes players arriving since last price update.';
-            container.appendChild(playerInfo);
-        }
 
         opportunitiesByLocation.forEach(location => {
             const group = document.createElement('section');
@@ -2174,7 +2059,6 @@
             group.dataset.itemCount = String(location.opportunities.length);
             group.dataset.expanded = String(expanded);
 
-            const counts = playerCounts.find(item => playerDestinationId(item.destination) === location.id) || {};
 
             // Always show the single strongest cargo-adjusted opportunity for
             // this buying location, even while the location group is collapsed.
@@ -2216,8 +2100,7 @@
             toggle.className = 'st-location-toggle';
             toggle.setAttribute('aria-expanded', String(expanded));
             const updateToggle = () => {
-                toggle.textContent = `${group.dataset.expanded === 'true' ? '▾' : '▸'} ${location.name} · ${location.opportunities.length} flip(s)` +
-                    (hasPlayerAccess ? ` · ${Number(counts.arrivals || 0)} players` : '');
+                toggle.textContent = `${group.dataset.expanded === 'true' ? '▾' : '▸'} ${location.name} · ${location.opportunities.length} flip(s)`;
             };
             updateToggle();
 
@@ -2497,16 +2380,21 @@
     async function collectApiTravelSales() {
         const apiKey = GM_getValue('flock_stature_api_key', null);
         if (!apiKey) return [];
+
         const result = await statureRequest('user', 'money', apiKey);
         const recent = result?.data?.money?.recent;
         if (!Array.isArray(recent)) {
             throw new Error('STATURE money response did not contain money.recent.');
         }
 
-        const tradeLogSales = collectTradeLogSales();
+        // Always return every valid travel_sell transaction. The backend stores
+        // unmatched transactions as pending, then enriches them when Trade Log
+        // details become available. Previously this function returned only
+        // matched rows, which meant a Trade Log parsing/matching miss discarded
+        // the sale completely and left the Profits tab empty.
         const candidates = recent
             .filter(tx => tx && tx.reason === 'travel_sell' &&
-                Number.isFinite(Number(tx.time)) &&
+                Number.isInteger(Number(tx.time)) &&
                 Number.isFinite(Number(tx.amount)) && Number(tx.amount) > 0)
             .map(tx => ({
                 transactionTime: Number(tx.time),
@@ -2519,16 +2407,18 @@
             }))
             .sort((a, b) => b.transactionTime - a.transactionTime);
 
-        const matched = [];
+        const tradeLogSales = collectTradeLogSales();
         const usedTransactions = new Set();
+        const matchesBySourceKey = new Map();
+
         for (const logSale of tradeLogSales) {
             let best = null;
             let bestDelta = Infinity;
             for (const tx of candidates) {
                 if (usedTransactions.has(tx.sourceKey) || tx.proceeds !== logSale.proceeds) continue;
                 const delta = Math.abs(tx.transactionTime * 1000 - new Date(logSale.approximateTime).getTime());
-                // Relative labels are approximate; use them only to match the
-                // visible Trade log row to an exact money API transaction.
+                // Relative labels are approximate; use them only to enrich the
+                // exact money API transaction, never to decide whether it saves.
                 if (delta <= 10 * 60 * 1000 && delta < bestDelta) {
                     best = tx;
                     bestDelta = delta;
@@ -2536,18 +2426,30 @@
             }
             if (!best) continue;
             usedTransactions.add(best.sourceKey);
-            matched.push({
-                sourceKey: best.sourceKey,
-                transactionTime: best.transactionTime,
-                soldAt: new Date(best.transactionTime * 1000).toISOString(),
-                itemName: logSale.itemName,
-                destination: logSale.destination,
-                quantity: logSale.quantity,
-                proceeds: logSale.proceeds,
-                profit: logSale.profit
-            });
+            matchesBySourceKey.set(best.sourceKey, logSale);
         }
-        return matched;
+
+        // Include all API sales. Matched rows carry the additional Trade Log
+        // fields; unmatched rows deliberately omit them and are saved as pending.
+        return candidates.map(tx => {
+            const match = matchesBySourceKey.get(tx.sourceKey);
+            if (!match) {
+                return {
+                    sourceKey: tx.sourceKey,
+                    transactionTime: tx.transactionTime,
+                    proceeds: tx.proceeds
+                };
+            }
+            return {
+                sourceKey: tx.sourceKey,
+                transactionTime: tx.transactionTime,
+                proceeds: tx.proceeds,
+                itemName: match.itemName,
+                destination: match.destination,
+                quantity: match.quantity,
+                profit: match.profit
+            };
+        });
     }
 
     let travelSalesSyncInProgress = false;
@@ -2566,12 +2468,21 @@
             }
             const sales = await collectApiTravelSales();
             if (sales.length) {
-                await priceRequest('POST', '/api/travel-sales', { sales });
+                const syncResult = await priceRequest('POST', '/api/travel-sales', { sales });
                 changed = true;
+                console.log(`[Flock Tracker] Travel sales sync: ${Number(syncResult.saved) || 0} new, ${Number(syncResult.enriched) || 0} enriched, ${Number(syncResult.received) || sales.length} received.`);
             }
             if (changed) await refreshTravelProfit();
         } catch (error) {
             console.warn('[Flock Tracker] Could not sync completed sales:', error.message || error);
+            const container = document.getElementById('stature-travel-profit-section');
+            if (container) {
+                const notice = document.createElement('div');
+                notice.className = 'st-no-route';
+                notice.style.color = '#ff7b72';
+                notice.textContent = `Travel sales sync failed: ${error.message || error}`;
+                container.appendChild(notice);
+            }
         } finally {
             travelSalesSyncInProgress = false;
         }
@@ -2596,7 +2507,15 @@
             const pending = document.createElement('div');
             pending.className = 'st-opportunity-detail';
             pending.textContent = `Profit pending: ${formatPrice(Number(result.pendingProceeds) || 0)} · ${Number(result.pendingSales) || 0} unmatched sale(s)`;
-            summary.append(realised, realisedValue, pending);
+            const community = document.createElement('div');
+            community.className = 'st-opportunity-detail';
+            community.style.marginTop = '10px';
+            community.textContent = 'All users · 3 days';
+            const communityValue = document.createElement('div');
+            communityValue.className = Number(result.communityTotalProfit) >= 0 ? 'st-profit' : 'st-loss';
+            communityValue.style.fontSize = '19px';
+            communityValue.textContent = `${Number(result.communityTotalProfit) >= 0 ? '+' : ''}${formatPrice(Number(result.communityTotalProfit) || 0)}`;
+            summary.append(realised, realisedValue, pending, community, communityValue);
             if (Number(result.totalLosses) > 0) {
                 const losses = document.createElement('div');
                 losses.className = 'st-opportunity-detail';
@@ -2625,6 +2544,12 @@
             });
         } catch (error) {
             console.warn('[Flock Tracker] Could not load realised travel profit:', error.message || error);
+            container.innerHTML = '';
+            const notice = document.createElement('div');
+            notice.className = 'st-no-route';
+            notice.style.color = '#ff7b72';
+            notice.textContent = `Could not load realised travel profit: ${error.message || error}`;
+            container.appendChild(notice);
         } finally {
             travelProfitRefreshInProgress = false;
         }
@@ -2782,18 +2707,22 @@
     }
 
     async function checkMinimumVersion() {
+        const cacheKey = 'flock_price_tracker_version_check_v1';
+        const cached = GM_getValue(cacheKey, null);
+        if (cached && Number(cached.checkedAt) > Date.now() - 60000 && typeof cached.allowed === 'boolean') {
+            if (!cached.allowed) showUpdateRequired(cached.minimum, cached.latest);
+            return cached.allowed;
+        }
         try {
             const result = await request('GET', '/api/version');
             const minimum = String(result.minimumVersion || '0');
             const latest = String(result.latestVersion || minimum);
-            if (compareVersions(SCRIPT_VERSION, minimum) < 0) {
-                showUpdateRequired(minimum, latest);
-                return false;
-            }
+            const allowed = compareVersions(SCRIPT_VERSION, minimum) >= 0;
+            GM_setValue(cacheKey, { checkedAt: Date.now(), allowed, minimum, latest });
+            if (!allowed) showUpdateRequired(minimum, latest);
+            return allowed;
         } catch (error) {
             // Older backend deployments do not expose /api/version yet.
-            // Continue startup; once the enforcement backend is deployed,
-            // all subsequent API calls carry X-Flock-Version.
             console.warn('[Flock Tracker] Version check unavailable:', error.message);
         }
         return true;
@@ -2803,37 +2732,78 @@
     // START TRACKER
     // --------------------------------------------------
 
+    // Align automatic price collection just after each STATURE half-hour update.
+    // The :02/:32 buffer avoids scanning while the game is still applying prices.
+    function startAlignedPriceCollection() {
+        const now = new Date();
+        const minute = now.getMinutes();
+        let nextMinute = minute < 2 ? 2 : minute < 32 ? 32 : 62;
+        const next = new Date(now);
+        next.setSeconds(0, 0);
+        next.setMinutes(nextMinute);
+        const delay = Math.max(1000, next.getTime() - now.getTime());
+
+        setTimeout(async () => {
+            await scanAndUpload();
+            await refreshPrices(false);
+            setInterval(async () => {
+                await scanAndUpload();
+                await refreshPrices(false);
+            }, REFRESH_INTERVAL);
+        }, delay);
+    }
+
     function start() {
         createPanel();
+        const cachedPrices = GM_getValue(SHARED_PRICES_CACHE_KEY, []);
+        if (Array.isArray(cachedPrices)) sharedPrices = cachedPrices;
         updatePlayerRegistrationDisplay();
+        renderPrices();
 
-        if (GM_getValue('flock_stature_api_key', null)) {
-            ensurePriceAccess().then(() => {
-                playerActivityMessage('STATURE API key verified. Shared Price Tracker access is active.', 'success');
-            }).catch(error => {
-                playerActivityMessage(error.message || 'Price Tracker access verification failed.', 'error');
-                setStatus(error.message || 'Price Tracker access verification failed.', 'error');
-            });
-        } else {
+        if (!GM_getValue('flock_stature_api_key', null)) {
             playerActivityMessage('Register a STATURE API key to unlock the Price Tracker.', 'normal');
             setStatus('Register a STATURE API key in Settings to use shared prices.', 'error');
         }
 
-        // One scan when the travel page is opened; no repeated background scans.
-        scanAndUpload(false);
-        refreshPrices();
-        updatePlayerRegistrationDisplay();
-        refreshPlayerCounts();
-        reportPlayerStatus();
-        syncCompletedSales();
-        refreshTravelProfit();
+        // Only one travel.php tab scans and performs scheduled backend polling.
+        // Follower tabs retain their UI and render the last shared-price snapshot.
+        runAsTabLeader(TRAVEL_POLLING_LOCK, async () => {
+            console.log('[Flock Tracker] This tab is the shared polling leader.');
+            if (GM_getValue('flock_stature_api_key', null)) {
+                try {
+                    await ensurePriceAccess();
+                    playerActivityMessage('STATURE API key verified. Shared Price Tracker access is active.', 'success');
+                } catch (error) {
+                    playerActivityMessage(error.message || 'Price Tracker access verification failed.', 'error');
+                    setStatus(error.message || 'Price Tracker access verification failed.', 'error');
+                }
+            }
 
-        setInterval(() => refreshPrices(false), REFRESH_INTERVAL);
-        setInterval(() => { syncCompletedSales(); refreshTravelProfit(); }, REFRESH_INTERVAL);
-        setInterval(() => {
-            reportPlayerStatus();
-            refreshPlayerCounts();
-        }, PLAYER_REPORT_INTERVAL);
+            await scanAndUpload(false);
+            await refreshPrices();
+            updatePlayerRegistrationDisplay();
+
+
+            await syncCompletedSales();
+            await refreshTravelProfit();
+
+            startAlignedPriceCollection();
+            // Sales remain at 15 minutes so pending/confirmed profit stays reasonably current.
+            setInterval(() => { syncCompletedSales(); refreshTravelProfit(); }, 15 * 60 * 1000);
+            updateLastScanDisplay();
+        }, () => {
+            const syncCachedPrices = () => {
+                const latest = GM_getValue(SHARED_PRICES_CACHE_KEY, []);
+                if (Array.isArray(latest) && JSON.stringify(latest) !== JSON.stringify(sharedPrices)) {
+                    sharedPrices = latest;
+                    renderPrices();
+                }
+            };
+            syncCachedPrices();
+            // Read the browser-shared cache only; this does not contact either API.
+            setInterval(syncCachedPrices, 5000);
+            setStatus('Background polling is running in another STATURE tab.', 'normal');
+        });
 
         updateLastScanDisplay();
         console.log(`[Flock Tracker] Version ${SCRIPT_VERSION} started.`);
@@ -2841,7 +2811,6 @@
 
     checkMinimumVersion().then(allowed => {
         if (!allowed) return;
-        startFlockHospitalMonitoring();
         if (/\/travel\.php$/i.test(window.location.pathname)) start();
     });
 
