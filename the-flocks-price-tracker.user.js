@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         The Flock's Price Tracker
 // @namespace    stature-price-tracker
-// @version      2.7.23
+// @version      2.7.24
 // @description  Price Tracker with 30-minute price-cycle collection and reduced background polling
 // @match        https://playstature.com/*
 // @grant        GM_xmlhttpRequest
@@ -18,7 +18,7 @@
     'use strict';
 
     const API = 'https://lamb.playstature.com/prices';
-    const SCRIPT_VERSION = '2.7.23';
+    const SCRIPT_VERSION = '2.7.24';
     const UPDATE_URL = 'https://greasyfork.org/scripts/608256';
     const REFRESH_INTERVAL = 30 * 60 * 1000; // Match STATURE price changes every half hour.
         const LAST_SCAN_KEY = 'flock_last_scan_v1';
@@ -936,13 +936,14 @@
         const panel = document.createElement('div');
         panel.id = 'stature-tracker-panel';
 
-        const savedWidth = Number(
-            GM_getValue('flock_window_width', 300)
-        );
-
-        // Start compact. Height is content-driven and grows only as needed.
-        panel.style.width =
-            `${Math.min(460, Math.max(320, savedWidth || 420))}px`;
+        const savedWidth = Number(GM_getValue('flock_window_width', 420)) || 420;
+        const savedHeight = Number(GM_getValue('flock_window_height', 560)) || 560;
+        panel.style.width = `${Math.min(window.innerWidth - 12, Math.max(310, savedWidth))}px`;
+        panel.style.height = `${Math.min(window.innerHeight - 12, Math.max(300, savedHeight))}px`;
+        panel.style.left = Math.max(0, Math.min(window.innerWidth - 100, Number(GM_getValue('flock_window_left', 20)))) + 'px';
+        panel.style.top = Math.max(0, Math.min(window.innerHeight - 60, Number(GM_getValue('flock_window_top', 80)))) + 'px';
+        panel.style.right = 'auto';
+        panel.style.bottom = 'auto';
 
         const savedLeft = GM_getValue('flock_window_left', null);
         const savedTop = GM_getValue('flock_window_top', null);
@@ -1067,6 +1068,11 @@
             </div>
         `;
 
+        const resizeHandle = document.createElement('div');
+        resizeHandle.className = 'st-resize';
+        resizeHandle.setAttribute('aria-label', 'Resize Price Tracker');
+        panel.appendChild(resizeHandle);
+
         const style = document.createElement('style');
 
         style.textContent = `
@@ -1077,23 +1083,26 @@
                 z-index: 999999;
                 display: flex;
                 flex-direction: column;
-                width: min(420px, 92vw);
-                min-width: min(320px, 92vw);
-                min-height: 0;
-                max-width: 92vw;
-                max-height: 82vh;
-                height: auto;
+                width: 420px;
+                height: 560px;
+                min-width: 310px;
+                min-height: 300px;
+                max-width: calc(100vw - 12px);
+                max-height: calc(100vh - 12px);
                 resize: none;
                 overflow: hidden;
                 box-sizing: border-box;
                 background: #171d19;
                 color: #f0f5ed;
                 border: 1px solid #465849;
-                border-radius: 9px;
-                box-shadow: 0 4px 18px rgba(0,0,0,.45);
+                border-radius: 18px;
+                box-shadow: 0 12px 30px #080d0980;
+                background: radial-gradient(ellipse at 12% 0%,#304432 0,transparent 40%),linear-gradient(180deg,#171d19 0,#202a22 100%);
                 font-family: Arial, sans-serif;
                 font-size: 13px;
             }
+
+            #stature-tracker-panel * { box-sizing: border-box; }
 
             #stature-tracker-panel .st-header {
                 touch-action: none;
@@ -1570,18 +1579,31 @@
                 border-top: 1px solid #465849;
             }
 
+            #stature-tracker-panel .st-resize {
+                position: absolute;
+                right: 0;
+                bottom: 0;
+                width: 22px;
+                height: 22px;
+                cursor: nwse-resize;
+                touch-action: none;
+                background: linear-gradient(135deg,transparent 50%,#789477 51%,#789477 58%,transparent 59%,transparent 68%,#789477 69%,#789477 76%,transparent 77%);
+            }
+
             #stature-tracker-panel.st-minimized {
                 display: inline-flex;
                 width: max-content !important;
-                max-width: none;
+                max-width: calc(100vw - 12px);
                 min-width: 0 !important;
-                height: auto !important;
-                min-height: 0 !important;
+                height: 38px !important;
+                min-height: 38px !important;
+                max-height: 38px !important;
                 padding: 0;
                 resize: none;
                 overflow: hidden;
-                border-radius: 999px;
+                border-radius: 20px;
             }
+            #stature-tracker-panel.st-minimized .st-resize { display:none; }
 
             #stature-tracker-panel.st-minimized .st-body,
             #stature-tracker-panel.st-minimized #stature-settings-button,
@@ -1591,28 +1613,31 @@
 
             #stature-tracker-panel.st-minimized .st-header {
                 width: auto;
-                min-height: 0;
-                padding: 3px 5px 3px 9px;
-                gap: 5px;
+                height: 38px;
+                min-height: 38px;
+                padding: 8px 12px;
+                gap: 7px;
                 border: 0;
+                border-radius: 20px;
+                align-items: center;
             }
 
             #stature-tracker-panel.st-minimized .st-header strong {
-                font-size: 10px;
+                font-size: 13px;
                 line-height: 1;
-                letter-spacing: .35px;
+                letter-spacing: .2px;
                 white-space: nowrap;
             }
 
             #stature-tracker-panel.st-minimized #stature-minimize-button {
-                width: 16px;
-                height: 16px;
-                min-width: 16px;
+                width: 22px;
+                height: 22px;
+                min-width: 22px;
                 padding: 0;
                 border-radius: 50%;
-                font-size: 11px;
-                line-height: 14px;
-                flex: 0 0 16px;
+                font-size: 13px;
+                line-height: 20px;
+                flex: 0 0 22px;
             }
         `;
 
@@ -1714,6 +1739,31 @@
             updateMinimizeState();
         }
 
+        let resizing = false;
+        let resizeStartX = 0, resizeStartY = 0, resizeStartWidth = 0, resizeStartHeight = 0;
+        resizeHandle.addEventListener('pointerdown', event => {
+            if (event.button !== undefined && event.button !== 0) return;
+            event.preventDefault();
+            event.stopPropagation();
+            const rect = panel.getBoundingClientRect();
+            resizing = true;
+            resizeStartX = event.clientX;
+            resizeStartY = event.clientY;
+            resizeStartWidth = rect.width;
+            resizeStartHeight = rect.height;
+            try { resizeHandle.setPointerCapture(event.pointerId); } catch (_) {}
+        });
+        resizeHandle.addEventListener('pointermove', event => {
+            if (!resizing) return;
+            const dx = event.clientX - resizeStartX;
+            const dy = event.clientY - resizeStartY;
+            const rect = panel.getBoundingClientRect();
+            panel.style.width = Math.max(310, Math.min(window.innerWidth - rect.left - 8, resizeStartWidth + dx)) + 'px';
+            panel.style.height = Math.max(300, Math.min(window.innerHeight - rect.top - 8, resizeStartHeight + dy)) + 'px';
+        });
+        function stopResizing() { if (resizing) { resizing = false; saveWindowSize(); } }
+        resizeHandle.addEventListener('pointerup', stopResizing);
+        resizeHandle.addEventListener('pointercancel', stopResizing);
         panel.addEventListener('pointerup', saveWindowSize);
         panel.addEventListener('mouseup', saveWindowSize);
 
