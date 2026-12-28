@@ -2469,7 +2469,6 @@
             if (losses.length) {
                 await priceRequest('POST', '/api/travel-losses', { losses });
                 changed = true;
-                await refreshTravelProfit();
             }
             const sales = await collectApiTravelSales();
             if (sales.length) {
@@ -2603,11 +2602,11 @@
             if (!best) return null;
             const quantity = getBuyQuantity(currentLocation.name, displayItemName(item), item.buyPrice);
             const cargoState = getCargoCapacity();
-                const cargoFull = !!cargoState && !cargoState.manual && cargoState.free === 0;
+            const cargoFull = !!cargoState && !cargoState.manual && cargoState.free === 0;
             if (quantity === null || (quantity <= 0 && !cargoFull)) return null;
             const totalCost = quantity * Number(item.buyPrice);
             const potentialProfit = quantity * (Number(best.sellPrice) - Number(item.buyPrice));
-            return { item, best, quantity, totalCost, potentialProfit };
+            return { item, best, quantity, totalCost, potentialProfit, cargoFull };
         }).filter(Boolean).sort((a, b) => b.potentialProfit - a.potentialProfit || displayItemName(a.item).localeCompare(displayItemName(b.item)));
 
         count.textContent = `${opportunities.length} profitable item(s)`;
@@ -2634,7 +2633,7 @@
             return;
         }
 
-        opportunities.forEach(({ item, best, quantity, totalCost, potentialProfit }) => {
+        opportunities.forEach(({ item, best, quantity, totalCost, potentialProfit, cargoFull }) => {
             const card = document.createElement('div');
             card.className = 'st-opportunity';
 
@@ -2644,7 +2643,7 @@
 
             const cost = document.createElement('div');
             cost.className = 'st-opportunity-detail';
-            cost.textContent = quantity === 0 && !!getCargoCapacity() && !getCargoCapacity().manual && getCargoCapacity().free === 0
+            cost.textContent = cargoFull
                 ? 'Cargo full · 0 free · Buy cost will be calculated when space is available'
                 : `Buy cost to fill cargo (${quantity}): ${formatPrice(totalCost)}`;
 
@@ -2655,7 +2654,7 @@
             const profit = document.createElement('div');
             profit.className = potentialProfit >= 0 ? 'st-profit' : 'st-loss';
             profit.style.fontSize = '12px';
-            profit.textContent = quantity === 0 && !!getCargoCapacity() && !getCargoCapacity().manual && getCargoCapacity().free === 0
+            profit.textContent = cargoFull
                 ? `Potential profit per item: +${formatPrice(Number(best.sellPrice) - Number(item.buyPrice))}`
                 : `Potential profit: ${potentialProfit >= 0 ? '+' : ''}${formatPrice(potentialProfit)}`;
 
