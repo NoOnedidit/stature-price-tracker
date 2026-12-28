@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         The Flock's Price Tracker
 // @namespace    stature-price-tracker
-// @version      2.7.13
+// @version      2.7.14
 // @updateURL    https://raw.githubusercontent.com/NoOnedidit/stature-price-tracker/refs/heads/main/the-flocks-price-tracker.user.js
 // @downloadURL  https://raw.githubusercontent.com/NoOnedidit/stature-price-tracker/refs/heads/main/the-flocks-price-tracker.user.js
 // @description  Price Tracker
@@ -18,7 +18,7 @@
     'use strict';
 
     const API = 'https://stature-price-tracker.onrender.com';
-    const SCRIPT_VERSION = '2.7.13';
+    const SCRIPT_VERSION = '2.7.14';
     const UPDATE_URL = 'https://github.com/NoOnedidit/stature-price-tracker/blob/main/the-flocks-price-tracker.user.js';
     const REFRESH_INTERVAL = 15 * 60 * 1000;
     const PLAYER_REPORT_INTERVAL = 60000;
@@ -1057,7 +1057,7 @@
 
         panel.innerHTML = `
             <div class="st-header">
-                <strong>Flock Tracker</strong>
+                <span class="st-brand"><span class="st-eyebrow">FLOCK CLOCK · THE FLOCKHOUSE</span><strong>Price Tracker</strong></span>
                 <div class="st-header-actions">
                     <button id="stature-settings-button" type="button" title="Settings" aria-label="Settings">⚙</button>
                     <button id="stature-minimize-button"
@@ -1150,7 +1150,7 @@
                 </div>
 
                 <div class="st-footer">
-                    Scan runs when the travel page opens · Prices refresh every 15 minutes
+                    Automatic scan on travel pages · Shared prices refresh every 15 minutes
                 </div>
             </div>
         `;
@@ -1159,28 +1159,18 @@
 
         style.textContent = `
             #stature-tracker-panel {
-                position: fixed;
-                right: 15px;
-                bottom: 15px;
-                z-index: 999999;
-                display: flex;
-                flex-direction: column;
-                width: min(300px, 88vw);
-                min-width: min(260px, 88vw);
-                min-height: 0;
-                max-width: 88vw;
-                max-height: 82vh;
-                height: auto;
-                resize: none;
-                overflow: hidden;
-                box-sizing: border-box;
-                background: #20242b;
-                color: #eeeeee;
-                border: 1px solid #59616e;
-                border-radius: 9px;
-                box-shadow: 0 4px 18px rgba(0,0,0,.45);
-                font-family: Arial, sans-serif;
-                font-size: 13px;
+                --st-bg:#171d19; --st-panel:#222b24; --st-line:#465849;
+                --st-muted:#d0dacb; --st-text:#f0f5ed; --st-green:#b6e0ad;
+                position:fixed; right:15px; bottom:15px; z-index:999999;
+                display:flex; flex-direction:column; width:min(420px,92vw);
+                min-width:min(320px,92vw); min-height:0; max-width:92vw;
+                max-height:82vh; height:auto; resize:none; overflow:hidden;
+                box-sizing:border-box;
+                background:radial-gradient(ellipse at 12% 0%,#304432 0,transparent 40%),linear-gradient(180deg,#171d19 0,#202a22 100%);
+                color:var(--st-text); border:1px solid var(--st-line);
+                border-radius:18px; box-shadow:0 12px 30px #080d0980;
+                font-family:system-ui,-apple-system,Segoe UI,sans-serif;
+                font-size:13px; line-height:1.5;
             }
 
             #stature-tracker-panel .st-header {
@@ -1192,25 +1182,25 @@
                 align-items: center;
                 gap: 10px;
                 padding: 7px 9px;
-                background: #303741;
-                border-bottom: 1px solid #454b55;
+                background: #222b24;
+                border-bottom: 1px solid #465849;
                 cursor: move;
                 user-select: none;
                 touch-action: none;
             }
 
-            #stature-tracker-panel .st-header strong {
-                font-size: 13px;
-                pointer-events: none;
-            }
+            #stature-tracker-panel .st-brand { display:flex; flex-direction:column; gap:1px; pointer-events:none; }
+            #stature-tracker-panel .st-eyebrow { color:#c5e5b9; font-size:9px; font-weight:850; letter-spacing:.13em; }
+            #stature-tracker-panel .st-header strong { color:#f5f8f2; font-size:17px; font-weight:850; letter-spacing:-.035em; line-height:1.2; pointer-events:none; }
 
             #stature-tracker-panel button {
-                background: #343b46;
+                background: #19221b;
                 color: white;
-                border: 1px solid #59616e;
-                border-radius: 5px;
-                padding: 5px 6px;
-                font-size: 10px;
+                border: 1px solid #607363;
+                border-radius: 10px;
+                padding: 8px 11px;
+                font-size: 11px;
+                font-weight: 700;
                 cursor: pointer;
             }
 
@@ -1251,9 +1241,9 @@
             #stature-tracker-panel .st-status {
                 flex: 0 0 auto;
                 padding: 5px 9px;
-                color: #cccccc;
+                color: #d0dacb;
                 font-size: 11px;
-                border-bottom: 1px solid #383e47;
+                border-bottom: 1px solid #465849;
             }
 
             #stature-tracker-panel .st-controls {
@@ -1266,7 +1256,7 @@
 
             #stature-tracker-panel .st-current-location {
                 flex: 1 1 100%;
-                color: #8fc7ff;
+                color: #b6e0ad;
                 font-weight: bold;
                 padding: 1px;
                 font-size: 11px;
@@ -1277,8 +1267,8 @@
                 flex: 0 0 auto;
                 gap: 3px;
                 padding: 4px 7px 0;
-                border-bottom: 1px solid #454b55;
-                background: #292f38;
+                border-bottom: 1px solid #465849;
+                background: #222b24;
             }
 
             #stature-tracker-panel .st-tab-button {
@@ -1288,15 +1278,15 @@
                 border-bottom: 0;
                 border-radius: 5px 5px 0 0;
                 background: transparent;
-                color: #aab3bf;
+                color: #d0dacb;
                 font-size: 10px;
                 white-space: nowrap;
             }
 
             #stature-tracker-panel .st-tab-button.active {
-                background: #20242b;
-                border-color: #59616e;
-                color: #8fc7ff;
+                background: #171d19;
+                border-color: #607363;
+                color: #b6e0ad;
                 font-weight: bold;
             }
 
@@ -1322,7 +1312,7 @@
             #stature-tracker-panel .st-player-panel {
                 padding: 9px 10px;
                 margin: 6px;
-                border: 1px solid #454b55;
+                border: 1px solid #465849;
                 border-radius: 7px;
                 flex: 0 0 auto;
             }
@@ -1336,7 +1326,7 @@
             }
 
             #stature-tracker-panel .st-player-heading {
-                color: #8fc7ff;
+                color: #b6e0ad;
                 font-weight: bold;
                 margin: 0 0 4px;
                 font-size: 11px;
@@ -1346,7 +1336,7 @@
             #stature-tracker-panel .st-player-registration-info,
             #stature-tracker-panel .st-player-registration-status,
             #stature-tracker-panel .st-player-updated {
-                color: #aab3bf;
+                color: #d0dacb;
                 font-size: 10px;
                 line-height: 1.5;
                 margin: 3px 0 5px;
@@ -1364,9 +1354,9 @@
                 flex: 1 1 auto;
                 min-width: 0;
                 box-sizing: border-box;
-                background: #343b46;
+                background: #19221b;
                 color: #fff;
-                border: 1px solid #59616e;
+                border: 1px solid #607363;
                 border-radius: 5px;
                 padding: 7px;
                 margin: 0;
@@ -1393,9 +1383,9 @@
                 width: auto;
                 padding: 6px 9px;
                 margin: 3px 0 5px;
-                border: 1px solid #59616e;
+                border: 1px solid #607363;
                 border-radius: 5px;
-                background: #343b46;
+                background: #19221b;
                 color: #fff;
                 font-size: 10px;
                 cursor: pointer;
@@ -1413,7 +1403,7 @@
             #stature-tracker-panel .st-player-count-heading {
                 margin-top: 16px;
                 padding-top: 10px;
-                border-top: 1px solid #454b55;
+                border-top: 1px solid #465849;
             }
 
             #stature-tracker-panel .st-player-count-row {
@@ -1421,28 +1411,28 @@
                 justify-content: space-between;
                 gap: 8px;
                 padding: 9px 3px;
-                border-bottom: 1px solid #353b44;
+                border-bottom: 1px solid #465849;
                 font-size: 11px;
             }
 
             #stature-tracker-panel .st-player-destination {
-                color: #e2e7ed;
+                color: #f0f5ed;
             }
 
             #stature-tracker-panel .st-player-count {
-                color: #7ee787;
+                color: #b6e0ad;
                 white-space: nowrap;
             }
 
             #stature-tracker-panel .st-player-empty {
-                color: #aab3bf;
+                color: #d0dacb;
                 font-size: 11px;
                 padding: 8px 3px;
             }
 
             #stature-tracker-panel .st-opportunity {
                 padding: 8px 4px;
-                border-bottom: 1px solid #353b44;
+                border-bottom: 1px solid #465849;
             }
 
             #stature-tracker-panel .st-opportunity-name {
@@ -1451,39 +1441,39 @@
             }
 
             #stature-tracker-panel .st-opportunity-detail {
-                color: #c4cbd4;
+                color: #d0dacb;
                 font-size: 11px;
                 line-height: 1.5;
             }
 
             #stature-tracker-panel .st-profit {
-                color: #7ee787;
+                color: #b6e0ad;
                 font-weight: bold;
             }
 
             #stature-tracker-panel .st-loss {
-                color: #ff9b9b;
+                color: #ffaaa0;
                 font-weight: bold;
             }
 
             #stature-tracker-panel .st-no-route {
-                color: #aab3bf;
+                color: #d0dacb;
                 font-size: 11px;
             }
 
             #stature-tracker-panel .st-search-wrap {
                 flex: 0 0 auto;
                 padding: 5px 8px 3px;
-                border-bottom: 1px solid #383e47;
+                border-bottom: 1px solid #465849;
             }
 
             #stature-tracker-panel #stature-item-search {
                 display: block;
                 width: 100%;
                 box-sizing: border-box;
-                background: #343b46;
-                color: #ffffff;
-                border: 1px solid #59616e;
+                background: #19221b;
+                color: #f0f5ed;
+                border: 1px solid #607363;
                 border-radius: 5px;
                 padding: 7px;
                 font-size: 11px;
@@ -1491,7 +1481,7 @@
             }
 
             #stature-tracker-panel #stature-item-search:focus {
-                border-color: #8fc7ff;
+                border-color: #b6e0ad;
             }
 
             #stature-tracker-panel .st-search-results {
@@ -1503,17 +1493,17 @@
 
             #stature-tracker-panel .st-search-item {
                 padding: 7px 3px;
-                border-top: 1px solid #454b55;
+                border-top: 1px solid #465849;
             }
 
             #stature-tracker-panel .st-search-item-title {
-                color: #8fc7ff;
+                color: #b6e0ad;
                 font-weight: bold;
                 margin-bottom: 5px;
             }
 
             #stature-tracker-panel .st-search-heading {
-                color: #e4c47a;
+                color: #c5e5b9;
                 font-size: 10px;
                 font-weight: bold;
                 text-transform: uppercase;
@@ -1525,36 +1515,36 @@
                 justify-content: space-between;
                 gap: 8px;
                 padding: 4px 2px;
-                border-bottom: 1px solid #353b44;
+                border-bottom: 1px solid #465849;
                 font-size: 11px;
             }
 
             #stature-tracker-panel .st-search-location {
                 min-width: 0;
                 overflow-wrap: anywhere;
-                color: #d7dce3;
+                color: #edf3e9;
             }
 
             #stature-tracker-panel .st-search-detail {
                 flex: 0 0 auto;
                 text-align: right;
-                color: #c4cbd4;
+                color: #d0dacb;
             }
 
             #stature-tracker-panel .st-search-best {
-                color: #7ee787;
+                color: #b6e0ad;
                 font-weight: bold;
             }
 
             #stature-tracker-panel .st-search-time {
                 display: block;
-                color: #8793a1;
+                color: #b3c0b0;
                 font-size: 9px;
                 margin-top: 2px;
             }
 
             #stature-tracker-panel .st-search-empty {
-                color: #aab3bf;
+                color: #d0dacb;
                 font-size: 11px;
                 padding: 6px 2px;
             }
@@ -1568,10 +1558,10 @@
             }
 
             #stature-tracker-panel .st-locations-dropdown {
-                border: 1px solid #454b55;
+                border: 1px solid #465849;
                 border-radius: 5px;
-                background: #292f38;
-                color: #e4c47a;
+                background: #222b24;
+                color: #c5e5b9;
                 font-size: 11px;
             }
 
@@ -1589,7 +1579,7 @@
             }
 
             #stature-tracker-panel .st-location-group {
-                border-bottom: 1px solid #454b55;
+                border-bottom: 1px solid #465849;
                 padding: 3px 0;
             }
 
@@ -1598,7 +1588,7 @@
                 width: 100%;
                 border: 0;
                 background: transparent;
-                color: #8fc7ff;
+                color: #b6e0ad;
                 cursor: pointer;
                 text-align: left;
                 font: inherit;
@@ -1608,13 +1598,13 @@
                 touch-action: manipulation;
             }
             #stature-tracker-panel .st-location-toggle:focus-visible {
-                outline: 2px solid #8fc7ff;
+                outline: 2px solid #b6e0ad;
                 outline-offset: 2px;
             }
             #stature-tracker-panel .st-location-content[hidden] { display: none !important; }
 
             #stature-tracker-panel .st-location-category {
-                color: #e4c47a;
+                color: #c5e5b9;
                 font-size: 10px;
                 font-weight: bold;
                 text-transform: uppercase;
@@ -1626,36 +1616,31 @@
                 justify-content: space-between;
                 gap: 8px;
                 padding: 4px 2px;
-                border-top: 1px solid #353b44;
+                border-top: 1px solid #465849;
                 font-size: 10px;
             }
 
             #stature-tracker-panel .st-location-item {
                 min-width: 0;
                 overflow-wrap: anywhere;
-                color: #d7dce3;
+                color: #edf3e9;
             }
 
             #stature-tracker-panel .st-location-values {
                 flex: 0 0 auto;
                 text-align: right;
-                color: #c4cbd4;
+                color: #d0dacb;
                 white-space: nowrap;
             }
 
             #stature-tracker-panel .st-location-updated {
                 display: block;
-                color: #8793a1;
+                color: #b3c0b0;
                 font-size: 9px;
                 margin-top: 2px;
             }
 
-            #stature-tracker-panel .st-price-count {
-                flex: 0 0 auto;
-                padding: 7px 12px 8px;
-                color: #aab3bf;
-                font-size: 11px;
-            }
+            #stature-tracker-panel .st-price-count { flex:0 0 auto; display:flex; align-items:center; margin:9px 10px 7px; padding:9px 11px; color:#d0dacb; font-size:11px; font-weight:750; border:1px solid #465849; border-radius:11px; background:rgba(34,43,36,.88); }
 
             #stature-tracker-panel .st-prices {
                 flex: 0 1 auto;
@@ -1668,7 +1653,7 @@
             #stature-tracker-panel .st-section {
                 padding: 7px 4px 4px;
                 margin-top: 5px;
-                color: #e4c47a;
+                color: #c5e5b9;
                 font-size: 11px;
                 font-weight: bold;
                 text-transform: uppercase;
@@ -1678,11 +1663,11 @@
             #stature-tracker-panel .st-footer {
                 flex: 0 0 auto;
                 padding: 5px 8px;
-                background: #292f38;
-                color: #9da8b5;
+                background: #222b24;
+                color: #d0dacb;
                 font-size: 10px;
                 text-align: center;
-                border-top: 1px solid #454b55;
+                border-top: 1px solid #465849;
             }
 
             #stature-tracker-panel.st-minimized {
