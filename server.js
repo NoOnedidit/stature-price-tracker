@@ -745,9 +745,11 @@ app.get("/api/travel-profit", requirePriceAccess, async (req, res) => {
       recentCommunityLosses.set(signature, timestamp);
       communityDeduped.push(row);
     }
+    // The all-users headline is a single-day aggregate (UTC today), not the
+    // three-day personal history shown in the daily breakdown below.
     const communityTotalProfit = communityDeduped
       .filter(row => row.sourceVersion === 2 || row.status === "matched" || row.status === "loss")
-      .filter(row => keys.includes(dateKey(new Date(row.soldAt))))
+      .filter(row => dateKey(new Date(row.soldAt)) === today)
       .reduce((sum, row) => sum + Number(row.profit || 0), 0);
 
     // Collapse duplicate customs and robber-loss rows in the response as well
