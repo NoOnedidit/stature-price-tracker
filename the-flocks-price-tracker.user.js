@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         The Flock's Price Tracker
 // @namespace    stature-price-tracker
-// @version      2.7.21
+// @version      2.7.22
 // @description  Price Tracker with 30-minute price-cycle collection and reduced background polling
 // @match        https://playstature.com/*
 // @grant        GM_xmlhttpRequest
@@ -18,7 +18,7 @@
     'use strict';
 
     const API = 'https://lamb.playstature.com/prices';
-    const SCRIPT_VERSION = '2.7.21';
+    const SCRIPT_VERSION = '2.7.22';
     const UPDATE_URL = 'https://greasyfork.org/scripts/608256';
     const REFRESH_INTERVAL = 30 * 60 * 1000; // Match STATURE price changes every half hour.
         const LAST_SCAN_KEY = 'flock_last_scan_v1';
@@ -942,7 +942,7 @@
 
         // Start compact. Height is content-driven and grows only as needed.
         panel.style.width =
-            `${Math.min(320, Math.max(260, savedWidth || 300))}px`;
+            `${Math.min(460, Math.max(320, savedWidth || 420))}px`;
 
         const savedLeft = GM_getValue('flock_window_left', null);
         const savedTop = GM_getValue('flock_window_top', null);
@@ -969,7 +969,7 @@
 
         panel.innerHTML = `
             <div class="st-header">
-                <strong>Flock Tracker</strong>
+                <strong>FLOCKHOUSE <span class="st-brand-subtitle">PRICE TRACKER</span></strong>
                 <div class="st-header-actions">
                     <button id="stature-settings-button" type="button" title="Settings" aria-label="Settings">⚙</button>
                     <button id="stature-minimize-button"
@@ -1077,18 +1077,18 @@
                 z-index: 999999;
                 display: flex;
                 flex-direction: column;
-                width: min(300px, 88vw);
-                min-width: min(260px, 88vw);
+                width: min(420px, 92vw);
+                min-width: min(320px, 92vw);
                 min-height: 0;
-                max-width: 88vw;
+                max-width: 92vw;
                 max-height: 82vh;
                 height: auto;
                 resize: none;
                 overflow: hidden;
                 box-sizing: border-box;
-                background: #20242b;
+                background: #17231d;
                 color: #eeeeee;
-                border: 1px solid #59616e;
+                border: 1px solid #496451;
                 border-radius: 9px;
                 box-shadow: 0 4px 18px rgba(0,0,0,.45);
                 font-family: Arial, sans-serif;
@@ -1104,8 +1104,8 @@
                 align-items: center;
                 gap: 10px;
                 padding: 7px 9px;
-                background: #303741;
-                border-bottom: 1px solid #454b55;
+                background: #20372b;
+                border-bottom: 1px solid #354d3e;
                 cursor: move;
                 user-select: none;
                 touch-action: none;
@@ -1117,9 +1117,9 @@
             }
 
             #stature-tracker-panel button {
-                background: #343b46;
+                background: #294333;
                 color: white;
-                border: 1px solid #59616e;
+                border: 1px solid #496451;
                 border-radius: 5px;
                 padding: 5px 6px;
                 font-size: 10px;
@@ -1127,13 +1127,15 @@
             }
 
             #stature-tracker-panel button:hover {
-                background: #46515f;
+                background: #355640;
             }
 
             #stature-tracker-panel button:disabled {
                 opacity: .55;
                 cursor: wait;
             }
+
+            #stature-tracker-panel .st-brand-subtitle { display:inline-block; margin-left:6px; color:#b8c9bc; font-size:10px; font-weight:600; letter-spacing:.12em; }
 
             #stature-tracker-panel .st-header-actions {
                 display: flex;
@@ -1163,9 +1165,9 @@
             #stature-tracker-panel .st-status {
                 flex: 0 0 auto;
                 padding: 5px 9px;
-                color: #cccccc;
+                color: #c5d3c8;
                 font-size: 11px;
-                border-bottom: 1px solid #383e47;
+                border-bottom: 1px solid #2d4234;
             }
 
             #stature-tracker-panel .st-controls {
@@ -1178,7 +1180,7 @@
 
             #stature-tracker-panel .st-current-location {
                 flex: 1 1 100%;
-                color: #8fc7ff;
+                color: #9bd5ae;
                 font-weight: bold;
                 padding: 1px;
                 font-size: 11px;
@@ -1189,8 +1191,8 @@
                 flex: 0 0 auto;
                 gap: 3px;
                 padding: 4px 7px 0;
-                border-bottom: 1px solid #454b55;
-                background: #292f38;
+                border-bottom: 1px solid #354d3e;
+                background: #1c2d23;
             }
 
             #stature-tracker-panel .st-tab-button {
@@ -1200,15 +1202,15 @@
                 border-bottom: 0;
                 border-radius: 5px 5px 0 0;
                 background: transparent;
-                color: #aab3bf;
+                color: #b8c9bc;
                 font-size: 10px;
                 white-space: nowrap;
             }
 
             #stature-tracker-panel .st-tab-button.active {
-                background: #20242b;
-                border-color: #59616e;
-                color: #8fc7ff;
+                background: #17231d;
+                border-color: #496451;
+                color: #9bd5ae;
                 font-weight: bold;
             }
 
@@ -1234,7 +1236,7 @@
             #stature-tracker-panel .st-player-panel {
                 padding: 9px 10px;
                 margin: 6px;
-                border: 1px solid #454b55;
+                border: 1px solid #354d3e;
                 border-radius: 7px;
                 flex: 0 0 auto;
             }
@@ -1248,7 +1250,7 @@
             }
 
             #stature-tracker-panel .st-player-heading {
-                color: #8fc7ff;
+                color: #9bd5ae;
                 font-weight: bold;
                 margin: 0 0 4px;
                 font-size: 11px;
@@ -1258,7 +1260,7 @@
             #stature-tracker-panel .st-player-registration-info,
             #stature-tracker-panel .st-player-registration-status,
             #stature-tracker-panel .st-player-updated {
-                color: #aab3bf;
+                color: #b8c9bc;
                 font-size: 10px;
                 line-height: 1.5;
                 margin: 3px 0 5px;
@@ -1276,9 +1278,9 @@
                 flex: 1 1 auto;
                 min-width: 0;
                 box-sizing: border-box;
-                background: #343b46;
+                background: #294333;
                 color: #fff;
-                border: 1px solid #59616e;
+                border: 1px solid #496451;
                 border-radius: 5px;
                 padding: 7px;
                 margin: 0;
@@ -1305,9 +1307,9 @@
                 width: auto;
                 padding: 6px 9px;
                 margin: 3px 0 5px;
-                border: 1px solid #59616e;
+                border: 1px solid #496451;
                 border-radius: 5px;
-                background: #343b46;
+                background: #294333;
                 color: #fff;
                 font-size: 10px;
                 cursor: pointer;
@@ -1350,23 +1352,23 @@
             }
 
             #stature-tracker-panel .st-no-route {
-                color: #aab3bf;
+                color: #b8c9bc;
                 font-size: 11px;
             }
 
             #stature-tracker-panel .st-search-wrap {
                 flex: 0 0 auto;
                 padding: 5px 8px 3px;
-                border-bottom: 1px solid #383e47;
+                border-bottom: 1px solid #2d4234;
             }
 
             #stature-tracker-panel #stature-item-search {
                 display: block;
                 width: 100%;
                 box-sizing: border-box;
-                background: #343b46;
+                background: #294333;
                 color: #ffffff;
-                border: 1px solid #59616e;
+                border: 1px solid #496451;
                 border-radius: 5px;
                 padding: 7px;
                 font-size: 11px;
@@ -1374,7 +1376,7 @@
             }
 
             #stature-tracker-panel #stature-item-search:focus {
-                border-color: #8fc7ff;
+                border-color: #9bd5ae;
             }
 
             #stature-tracker-panel .st-search-results {
@@ -1386,11 +1388,11 @@
 
             #stature-tracker-panel .st-search-item {
                 padding: 7px 3px;
-                border-top: 1px solid #454b55;
+                border-top: 1px solid #354d3e;
             }
 
             #stature-tracker-panel .st-search-item-title {
-                color: #8fc7ff;
+                color: #9bd5ae;
                 font-weight: bold;
                 margin-bottom: 5px;
             }
@@ -1437,7 +1439,7 @@
             }
 
             #stature-tracker-panel .st-search-empty {
-                color: #aab3bf;
+                color: #b8c9bc;
                 font-size: 11px;
                 padding: 6px 2px;
             }
@@ -1451,9 +1453,9 @@
             }
 
             #stature-tracker-panel .st-locations-dropdown {
-                border: 1px solid #454b55;
+                border: 1px solid #354d3e;
                 border-radius: 5px;
-                background: #292f38;
+                background: #1c2d23;
                 color: #e4c47a;
                 font-size: 11px;
             }
@@ -1472,7 +1474,7 @@
             }
 
             #stature-tracker-panel .st-location-group {
-                border-bottom: 1px solid #454b55;
+                border-bottom: 1px solid #354d3e;
                 padding: 3px 0;
             }
 
@@ -1481,7 +1483,7 @@
                 width: 100%;
                 border: 0;
                 background: transparent;
-                color: #8fc7ff;
+                color: #9bd5ae;
                 cursor: pointer;
                 text-align: left;
                 font: inherit;
@@ -1491,7 +1493,7 @@
                 touch-action: manipulation;
             }
             #stature-tracker-panel .st-location-toggle:focus-visible {
-                outline: 2px solid #8fc7ff;
+                outline: 2px solid #9bd5ae;
                 outline-offset: 2px;
             }
             #stature-tracker-panel .st-location-content[hidden] { display: none !important; }
@@ -1536,7 +1538,7 @@
             #stature-tracker-panel .st-price-count {
                 flex: 0 0 auto;
                 padding: 7px 12px 8px;
-                color: #aab3bf;
+                color: #b8c9bc;
                 font-size: 11px;
             }
 
@@ -1561,11 +1563,11 @@
             #stature-tracker-panel .st-footer {
                 flex: 0 0 auto;
                 padding: 5px 8px;
-                background: #292f38;
+                background: #1c2d23;
                 color: #9da8b5;
                 font-size: 10px;
                 text-align: center;
-                border-top: 1px solid #454b55;
+                border-top: 1px solid #354d3e;
             }
 
             #stature-tracker-panel.st-minimized {
@@ -2021,16 +2023,19 @@
             const losses = candidates.filter(entry => Number(entry.best.sellPrice) < Number(entry.price.buyPrice));
             const selected = profitable.length ? profitable : (showUnprofitable ? losses : []);
             if (!selected.length) continue;
-            selected.sort((a, b) => {
-                const marginA = Number(a.best.sellPrice) - Number(a.price.buyPrice);
-                const marginB = Number(b.best.sellPrice) - Number(b.price.buyPrice);
-                return profitable.length
-                    ? marginB - marginA || displayItemName(a.price).localeCompare(displayItemName(b.price))
-                    : marginB - marginA || displayItemName(a.price).localeCompare(displayItemName(b.price));
-            });
-            opportunitiesByLocation.push({ ...location, opportunities: selected, isUnprofitable: profitable.length === 0 });
+            const scoreFlip = entry => {
+                const quantity = getBuyQuantity(location.name, displayItemName(entry.price), entry.price.buyPrice);
+                const perItem = Number(entry.best.sellPrice) - Number(entry.price.buyPrice);
+                return quantity !== null && quantity > 0 ? quantity * perItem : perItem;
+            };
+            selected.sort((a, b) =>
+                scoreFlip(b) - scoreFlip(a) ||
+                (Number(b.best.sellPrice) - Number(b.price.buyPrice)) - (Number(a.best.sellPrice) - Number(a.price.buyPrice)) ||
+                displayItemName(a.price).localeCompare(displayItemName(b.price))
+            );
+            opportunitiesByLocation.push({ ...location, opportunities: selected, bestEstimatedProfit: scoreFlip(selected[0]), isUnprofitable: profitable.length === 0 });
         }
-        opportunitiesByLocation.sort((a, b) => a.name.localeCompare(b.name));
+        opportunitiesByLocation.sort((a, b) => b.bestEstimatedProfit - a.bestEstimatedProfit || a.name.localeCompare(b.name));
 
         if (!opportunitiesByLocation.length) {
             const empty = document.createElement('div');
@@ -2510,7 +2515,7 @@
             const community = document.createElement('div');
             community.className = 'st-opportunity-detail';
             community.style.marginTop = '10px';
-            community.textContent = 'All users · 3 days';
+            community.textContent = 'All users · Today (UTC)';
             const communityValue = document.createElement('div');
             communityValue.className = Number(result.communityTotalProfit) >= 0 ? 'st-profit' : 'st-loss';
             communityValue.style.fontSize = '19px';
@@ -2603,7 +2608,7 @@
             const totalCost = quantity * Number(item.buyPrice);
             const potentialProfit = quantity * (Number(best.sellPrice) - Number(item.buyPrice));
             return { item, best, quantity, totalCost, potentialProfit };
-        }).filter(Boolean).sort((a, b) => b.potentialProfit - a.potentialProfit);
+        }).filter(Boolean).sort((a, b) => b.potentialProfit - a.potentialProfit || displayItemName(a.item).localeCompare(displayItemName(b.item)));
 
         count.textContent = `${opportunities.length} profitable item(s)`;
         container.innerHTML = '';
