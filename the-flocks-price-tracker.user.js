@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         The Flock's Price Tracker
 // @namespace    stature-price-tracker
-// @version      2.7.26
+// @version      2.7.27
 // @description  Price Tracker with 30-minute price-cycle collection and reduced background polling
 // @match        https://playstature.com/*
 // @grant        GM_xmlhttpRequest
@@ -18,7 +18,7 @@
     'use strict';
 
     const API = 'https://lamb.playstature.com/prices';
-    const SCRIPT_VERSION = '2.7.26';
+    const SCRIPT_VERSION = '2.7.27';
     const UPDATE_URL = 'https://greasyfork.org/scripts/608256';
     const REFRESH_INTERVAL = 30 * 60 * 1000; // Match STATURE price changes every half hour.
         const LAST_SCAN_KEY = 'flock_last_scan_v1';
@@ -1059,6 +1059,13 @@
                             <input type="number" id="stature-manual-max-cargo" min="1" step="1" inputmode="numeric" placeholder="Enter maximum cargo" style="width:100%;box-sizing:border-box">
                             <div class="st-player-updated">Enter your maximum cargo amount. This value is used instead of automatic cargo detection.</div>
                         </div>
+                        <div class="st-player-heading" style="margin-top:14px">APPEARANCE</div>
+                        <label style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin:8px 0;cursor:pointer">
+                            <span>Theme colour</span>
+                            <input type="color" id="stature-theme-colour" value="#222b24" aria-label="Choose Price Tracker theme colour" style="width:52px;height:34px;padding:2px;cursor:pointer">
+                        </label>
+                        <div class="st-player-updated">Choose any colour using the colour wheel. Your choice is saved automatically and applies to the expanded and minimized tracker.</div>
+                        <button type="button" id="stature-reset-theme-colour" style="margin-top:8px">Reset theme colour</button>
                     </div>
                 </div>
 
@@ -1832,6 +1839,29 @@
             const locations = document.getElementById('stature-locations-wrap');
             if (locations) delete locations.dataset.priceSignature;
             renderLocations();
+        });
+
+        const themeColourInput = document.getElementById('stature-theme-colour');
+        const resetThemeColourButton = document.getElementById('stature-reset-theme-colour');
+        const applyThemeColour = colour => {
+            const safeColour = /^#[0-9a-f]{6}$/i.test(colour) ? colour : '#222b24';
+            panel.style.setProperty('--st-theme-colour', safeColour);
+            panel.style.borderColor = safeColour;
+            const header = panel.querySelector('.st-header');
+            if (header) header.style.background = safeColour;
+            panel.querySelectorAll('.st-tab-button.active, .st-player-heading, .st-current-location').forEach(node => { node.style.color = safeColour; });
+            panel.querySelectorAll('.st-tab-button.active').forEach(node => { node.style.borderColor = safeColour; });
+        };
+        themeColourInput.value = GM_getValue('flock_price_tracker_theme_colour', '#222b24');
+        applyThemeColour(themeColourInput.value);
+        themeColourInput.addEventListener('input', () => {
+            GM_setValue('flock_price_tracker_theme_colour', themeColourInput.value);
+            applyThemeColour(themeColourInput.value);
+        });
+        resetThemeColourButton.addEventListener('click', () => {
+            themeColourInput.value = '#222b24';
+            GM_setValue('flock_price_tracker_theme_colour', '#222b24');
+            applyThemeColour(themeColourInput.value);
         });
 
         const itemSearchInput = document.getElementById('stature-item-search');
