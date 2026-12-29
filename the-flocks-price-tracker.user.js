@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         The Flock's Price Tracker
 // @namespace    stature-price-tracker
-// @version      2.7.27
+// @version      2.7.28
 // @description  Price Tracker with 30-minute price-cycle collection and reduced background polling
 // @match        https://playstature.com/*
 // @grant        GM_xmlhttpRequest
@@ -18,7 +18,7 @@
     'use strict';
 
     const API = 'https://lamb.playstature.com/prices';
-    const SCRIPT_VERSION = '2.7.27';
+    const SCRIPT_VERSION = '2.7.28';
     const UPDATE_URL = 'https://greasyfork.org/scripts/608256';
     const REFRESH_INTERVAL = 30 * 60 * 1000; // Match STATURE price changes every half hour.
         const LAST_SCAN_KEY = 'flock_last_scan_v1';
@@ -1706,13 +1706,6 @@
 
         header.addEventListener('pointerup', stopDragging);
         header.addEventListener('pointercancel', stopDragging);
-        document.getElementById('stature-minimize-button').addEventListener('click', event => {
-            if (!suppressMinimizeClick) return;
-            event.preventDefault();
-            event.stopImmediatePropagation();
-            suppressMinimizeClick = false;
-        }, true);
-
         // MINIMISE / RESTORE
 
         const minimizeButton = document.getElementById(
