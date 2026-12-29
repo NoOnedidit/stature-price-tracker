@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         The Flock's Price Tracker
 // @namespace    stature-price-tracker
-// @version      2.7.29
+// @version      2.7.30
 // @description  Price Tracker with 30-minute price-cycle collection and reduced background polling
 // @match        https://playstature.com/*
 // @grant        GM_xmlhttpRequest
@@ -18,7 +18,7 @@
     'use strict';
 
     const API = 'https://lamb.playstature.com/prices';
-    const SCRIPT_VERSION = '2.7.29';
+    const SCRIPT_VERSION = '2.7.30';
     const UPDATE_URL = 'https://greasyfork.org/scripts/608256';
     const REFRESH_INTERVAL = 30 * 60 * 1000; // Match STATURE price changes every half hour.
         const LAST_SCAN_KEY = 'flock_last_scan_v1';
@@ -1062,7 +1062,15 @@
                         <div class="st-player-heading" style="margin-top:14px">APPEARANCE</div>
                         <label style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin:8px 0;cursor:pointer">
                             <span>Theme colour</span>
-                            <input type="color" id="stature-theme-colour" value="#222b24" aria-label="Choose Price Tracker theme colour" style="width:52px;height:34px;padding:2px;cursor:pointer">
+                            <div id="stature-theme-picker" style="display:grid;grid-template-columns:58px 1fr;gap:8px;align-items:center;width:100%">
+                            <input type="color" id="stature-theme-colour" value="#222b24" aria-label="Choose colour" style="width:56px;height:38px;padding:2px;cursor:pointer">
+                            <input type="text" id="stature-theme-hex" value="#222B24" maxlength="7" aria-label="Hex colour" spellcheck="false" style="width:100%;min-width:0;padding:7px;background:#111;color:#fff;border:1px solid #718071;border-radius:5px">
+                            <div style="grid-column:1/-1;display:grid;gap:5px">
+                              <label style="display:flex;align-items:center;gap:8px">R <input type="range" id="st-theme-r" min="0" max="255" value="34" style="flex:1"><output id="st-theme-r-value">34</output></label>
+                              <label style="display:flex;align-items:center;gap:8px">G <input type="range" id="st-theme-g" min="0" max="255" value="43" style="flex:1"><output id="st-theme-g-value">43</output></label>
+                              <label style="display:flex;align-items:center;gap:8px">B <input type="range" id="st-theme-b" min="0" max="255" value="36" style="flex:1"><output id="st-theme-b-value">36</output></label>
+                            </div>
+                          </div>
                         </label>
                         <div class="st-player-updated">Choose any colour using the colour wheel. Your choice is saved automatically and applies to the expanded and minimized tracker.</div>
                         <button type="button" id="stature-reset-theme-colour" style="margin-top:8px">Reset theme colour</button>
@@ -1723,7 +1731,7 @@
             GM_setValue('flock_window_minimized', minimized);
         }
 
-        minimizeButton.addEventListener('click', () => {
+        minimizeButton.addEventListener('pointerdown', event => { event.stopPropagation(); });\n        minimizeButton.addEventListener('click', event => {\n            event.stopPropagation();
             panel.classList.toggle('st-minimized');
             updateMinimizeState();
         });
@@ -1835,33 +1843,40 @@
         });
 
         const themeColourInput = document.getElementById('stature-theme-colour');
+        const themeHexInput = document.getElementById('stature-theme-hex');
+        const rgbInputs = ['r','g','b'].map(channel => document.getElementById('st-theme-' + channel));
+        const rgbOutputs = ['r','g','b'].map(channel => document.getElementById('st-theme-' + channel + '-value'));
         const resetThemeColourButton = document.getElementById('stature-reset-theme-colour');
-        const applyThemeColour = colour => {
+        const hexToRgb = hex => [1,3,5].map(i => parseInt(hex.slice(i,i+2),16));
+        const rgbToHex = values => '#' + values.map(v => Math.max(0,Math.min(255,Number(v)||0)).toString(16).padStart(2,'0')).join('').toUpperCase();
+        const applyThemeColour = (colour, source = 'all') => {
             const safeColour = /^#[0-9a-f]{6}$/i.test(colour) ? colour : '#222b24';
+            const rgb = hexToRgb(safeColour);
             panel.style.setProperty('--st-theme-colour', safeColour);
             panel.style.borderColor = safeColour;
             const header = panel.querySelector('.st-header');
             if (header) header.style.background = safeColour;
-            // Keep text light against the tracker's dark tab and panel backgrounds.
-            // The chosen theme colour is an accent/background colour, not a text colour.
-            panel.querySelectorAll('.st-tab-button.active, .st-player-heading, .st-current-location').forEach(node => {
-                node.style.color = '#e8f0e8';
-            });
-            panel.querySelectorAll('.st-tab-button.active').forEach(node => {
-                node.style.borderColor = safeColour;
-            });
+            panel.querySelectorAll('.st-tab-button.active, .st-player-heading, .st-current-location').forEach(node => { node.style.color = '#ffffff'; });
+            panel.querySelectorAll('.st-tab-button.active').forEach(node => { node.style.borderColor = safeColour; });
+            if (source !== 'wheel') themeColourInput.value = safeColour;
+            if (source !== 'hex') themeHexInput.value = safeColour;
+            rgbInputs.forEach((input,i) => { if (source !== 'rgb') input.value = String(rgb[i]); rgbOutputs[i].value = String(rgb[i]); rgbOutputs[i].textContent = String(rgb[i]); });
+            GM_setValue('flock_price_tracker_theme_colour', safeColour);
         };
-        themeColourInput.value = GM_getValue('flock_price_tracker_theme_colour', '#222b24');
-        applyThemeColour(themeColourInput.value);
-        themeColourInput.addEventListener('input', () => {
-            GM_setValue('flock_price_tracker_theme_colour', themeColourInput.value);
-            applyThemeColour(themeColourInput.value);
-        });
-        resetThemeColourButton.addEventListener('click', () => {
-            themeColourInput.value = '#222b24';
-            GM_setValue('flock_price_tracker_theme_colour', '#222b24');
-            applyThemeColour(themeColourInput.value);
-        });
+        applyThemeColour(GM_getValue('flock_price_tracker_theme_colour', '#222b24'));
+        themeColourInput.addEventListener('input', () => applyThemeColour(themeColourInput.value, 'wheel'));
+        themeHexInput.addEventListener('change', () => { if (/^#[0-9a-f]{6}$/i.test(themeHexInput.value.trim())) applyThemeColour(themeHexInput.value.trim(), 'hex'); else themeHexInput.value = themeColourInput.value.toUpperCase(); });
+        rgbInputs.forEach((input,i) => input.addEventListener('input', () => {
+            const values = rgbInputs.map(control => Number(control.value));
+            const colour = rgbToHex(values);
+            panel.style.borderColor = colour;
+            const header = panel.querySelector('.st-header'); if (header) header.style.background = colour;
+            themeColourInput.value = colour; themeHexInput.value = colour;
+            rgbOutputs[i].value = input.value; rgbOutputs[i].textContent = input.value;
+            GM_setValue('flock_price_tracker_theme_colour', colour);
+            applyThemeColour(colour, 'rgb');
+        }));
+        resetThemeColourButton.addEventListener('click', () => applyThemeColour('#222b24'));
 
         const itemSearchInput = document.getElementById('stature-item-search');
 
