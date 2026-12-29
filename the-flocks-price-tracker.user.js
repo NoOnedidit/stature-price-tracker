@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         The Flock's Price Tracker
 // @namespace    stature-price-tracker
-// @version      2.7.28
+// @version      2.7.29
 // @description  Price Tracker with 30-minute price-cycle collection and reduced background polling
 // @match        https://playstature.com/*
 // @grant        GM_xmlhttpRequest
@@ -18,7 +18,7 @@
     'use strict';
 
     const API = 'https://lamb.playstature.com/prices';
-    const SCRIPT_VERSION = '2.7.28';
+    const SCRIPT_VERSION = '2.7.29';
     const UPDATE_URL = 'https://greasyfork.org/scripts/608256';
     const REFRESH_INTERVAL = 30 * 60 * 1000; // Match STATURE price changes every half hour.
         const LAST_SCAN_KEY = 'flock_last_scan_v1';
@@ -1842,8 +1842,14 @@
             panel.style.borderColor = safeColour;
             const header = panel.querySelector('.st-header');
             if (header) header.style.background = safeColour;
-            panel.querySelectorAll('.st-tab-button.active, .st-player-heading, .st-current-location').forEach(node => { node.style.color = safeColour; });
-            panel.querySelectorAll('.st-tab-button.active').forEach(node => { node.style.borderColor = safeColour; });
+            // Keep text light against the tracker's dark tab and panel backgrounds.
+            // The chosen theme colour is an accent/background colour, not a text colour.
+            panel.querySelectorAll('.st-tab-button.active, .st-player-heading, .st-current-location').forEach(node => {
+                node.style.color = '#e8f0e8';
+            });
+            panel.querySelectorAll('.st-tab-button.active').forEach(node => {
+                node.style.borderColor = safeColour;
+            });
         };
         themeColourInput.value = GM_getValue('flock_price_tracker_theme_colour', '#222b24');
         applyThemeColour(themeColourInput.value);
