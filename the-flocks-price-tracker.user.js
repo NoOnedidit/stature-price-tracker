@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         The Flock's Price Tracker
 // @namespace    stature-price-tracker
-// @version      2.7.31
+// @version      2.7.32
 // @description  Price Tracker with 30-minute price-cycle collection and reduced background polling
 // @match        https://playstature.com/*
 // @grant        GM_xmlhttpRequest
@@ -18,7 +18,7 @@
     'use strict';
 
     const API = 'https://lamb.playstature.com/prices';
-    const SCRIPT_VERSION = '2.7.31';
+    const SCRIPT_VERSION = '2.7.32';
     const UPDATE_URL = 'https://greasyfork.org/scripts/608256';
     const REFRESH_INTERVAL = 30 * 60 * 1000; // Match STATURE price changes every half hour.
         const LAST_SCAN_KEY = 'flock_last_scan_v1';
@@ -541,7 +541,7 @@
     async function ensurePriceAccess(force = false) {
         const apiKey = GM_getValue('flock_stature_api_key', null);
         if (!apiKey) {
-            throw new Error('A STATURE API key is required. Register one in Settings to use shared prices.');
+            throw new Error('A STATURE API key is required. Add it in Stature PDA Settings to use shared prices.');
         }
 
         if (!force && priceAccessToken && priceAccessExpiresAt > Date.now() + 60000) {
@@ -2890,8 +2890,8 @@
         renderPrices();
 
         if (!GM_getValue('flock_stature_api_key', null)) {
-            playerActivityMessage('Register a STATURE API key to unlock the Price Tracker.', 'normal');
-            setStatus('Register a STATURE API key in Settings to use shared prices.', 'error');
+            playerActivityMessage('Add your STATURE API key in Stature PDA Settings to unlock the Price Tracker.', 'normal');
+            setStatus('Add your STATURE API key in Stature PDA Settings to use shared prices.', 'error');
         }
 
         // Only one travel.php tab scans and performs scheduled backend polling.
