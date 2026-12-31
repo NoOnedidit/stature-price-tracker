@@ -506,19 +506,47 @@ app.get("/api/prices", requirePriceAccess, async (req, res) => {
       match.destination = String(req.query.destination).slice(0, 80);
     }
 
-    const prices = await observations.aggregate([
+    const storedPrices = await observations.aggregate([
       { $match: match },
       { $sort: { observedAt: -1 } },
       {
         $group: {
           _id: { destination: "$destination", item: "$item", category: "$category" },
-          observation: { $first: "$$ROOT" }
+          observation: { $first: "$ROOT" }
         }
       },
       { $replaceRoot: { newRoot: "$observation" } },
       { $sort: { destination: 1, item: 1 } },
       { $limit: 1000 }
     ]).toArray();
+
+    // The Abroad Prices view is for tradable market observations only.
+    // Older/imported records can contain non-market upgrade data even though
+    // new observations are restricted to market and speciality_shop.
+    const normalisePriceLabel = value => String(value || "")
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, " ")
+      .trim();
+    const prices = storedPrices.filter(price => {
+      const category = normalisePriceLabel(price.category);
+      const itemName = normalisePriceLabel(price.itemName || price.item);
+      const itemId = normalisePriceLabel(price.item);
+      const destination = normalisePriceLabel(price.destinationName || price.destination);
+      const marketCategory = category === "market" || category === "speciality shop";
+      const vehicleUpgrade = category.includes("vehicle") ||
+        category.includes("upgrade") ||
+        itemName.includes("vehicle upgrade") ||
+        itemId.includes("vehicle upgrade");
+      const greyhavenUpgrade = destination.includes("greyhaven") &&
+        (itemName === "travel gear" ||
+          itemId === "travel gear" ||
+          itemName.includes("vehicle upgrade") ||
+          itemId.includes("vehicle upgrade") ||
+          ["bolted lockbox", "hidden compartment", "steamer trunk"].includes(itemName) ||
+          ["bolted lockbox", "hidden compartment", "steamer trunk"].includes(itemId));
+      return marketCategory && !vehicleUpgrade && !greyhavenUpgrade;
+    });
 
     res.json({ ok: true, count: prices.length, prices });
   } catch (error) {
