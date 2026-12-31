@@ -512,7 +512,7 @@ app.get("/api/prices", requirePriceAccess, async (req, res) => {
       {
         $group: {
           _id: { destination: "$destination", item: "$item", category: "$category" },
-          observation: { $first: "$ROOT" }
+          observation: { $first: "$$ROOT" }
         }
       },
       { $replaceRoot: { newRoot: "$observation" } },
